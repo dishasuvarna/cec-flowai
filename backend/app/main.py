@@ -1,0 +1,738 @@
+import io
+import re
+import shutil
+from contextlib import asynccontextmanager
+from datetime import date, datetime
+from typing import List, Optional
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from openpyxl import load_workbook
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from . import workflow as wf
+from .config import BROCHURE_DIR, CERT_DIR
+from .db import Base, engine, get_db
+from .models import (Approval, Attendance, AuditLog, Certificate, Hackathon, InstitutionalRequest,
+                     Notification, Subject, Team, TeamMember, User)
+from .pdf_extract import extract_hackathon_from_pdf
+from .rules import find_overlap
+from .security import current_user, make_token, require, verify_password
+
+
+@asynccontextmanager
+async def lifespan(app):
+    Base.metadata.create_all(engine)
+    yield
+
+
+app = FastAPI(title="Hackathon Permission Portal", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+
+# ------------------------------------------------------------------ schemas
+class LoginIn(BaseModel):
+    login: str          # USN, VTU ID, or email
+    aadhaar: Optional[str] = None
+    password: Optional[str] = None
+
+
+class RequestIn(BaseModel):
+    title: str
+    description: str
+    category: Optional[str] = None      # optional hint: event_permission | student_grievance | purchase_approval
+    amount: Optional[float] = None
+
+
+class RequestDecisionIn(BaseModel):
+    decision: str                       # approve | reject | meet_in_person
+    comment: str = ""
+
+
+class HackathonIn(BaseModel):
+    name: str
+    organizer: Optional[str] = None
+    start_date: date
+    end_date: date
+    semester: str
+
+
+class TeamIn(BaseModel):
+    name: str
+    hackathon_id: int
+
+
+class InviteIn(BaseModel):
+    usn: str
+
+
+class RespondIn(BaseModel):
+    accept: bool
+
+
+class DatesIn(BaseModel):
+    start_date: date
+    end_date: date
+
+
+class DecisionIn(BaseModel):
+    decision: str                       # approve | reject | meet_in_person
+    comment: str = ""
+    reject_usns: List[str] = []         # for TG/CA: reject only these members
+
+
+class OverrideIn(BaseModel):
+    usn: str
+
+
+class LeaveIn(BaseModel):
+    on_leave: bool
+    substitute_id: Optional[int] = None
+
+
+# ------------------------------------------------------------------ helpers
+def get_team(db: Session, team_id: int) -> Team:
+    t = db.get(Team, team_id)
+    if not t:
+        raise HTTPException(404, "Team not found")
+    return t
+
+
+def team_view(db: Session, t: Team) -> dict:
+    h = db.get(Hackathon, t.hackathon_id)
+    members = []
+    for m in db.query(TeamMember).filter(TeamMember.team_id == t.id).all():
+        u = db.query(User).filter(User.usn == m.usn).first()
+        att_rows = db.query(Attendance).filter(Attendance.usn == m.usn).all()
+        att_list = [{"code": db.get(Subject, a.subject_id).code, "percent": a.percent} for a in att_rows]
+        min_att = min((a.percent for a in att_rows), default=None)
+        members.append({"usn": m.usn, "status": m.status, "flag": m.flag, "reason": m.reason,
+                        "hod_override": m.hod_override,
+                        "name": u.name if u else None, "email": u.email if u else None,
+                        "phone": u.phone if u else None,
+                        "min_attendance": min_att, "attendance": att_list})
+    approvals = [{"id": a.id, "stage": a.stage, "assignee_id": a.assignee_id, "status": a.status,
+                  "subjects": a.subjects, "usns": a.usns, "comment": a.comment}
+                 for a in db.query(Approval).filter(Approval.team_id == t.id).order_by(Approval.id)]
+    return {"id": t.id, "name": t.name, "status": t.status, "route": t.route,
+            "stage": wf.current_stage(t) if t.status == "in_review" and t.route else None,
+            "leader_usn": t.leader_usn, "hackathon": h.name, "hackathon_id": h.id,
+            "organizer": h.organizer, "brochure_ready": bool(h.brochure_path),
+            "start_date": t.start_date, "end_date": t.end_date,
+            "letter_ready": bool(t.letter_path), "members": members, "approvals": approvals}
+
+
+def need_leader(db, team_id, user) -> Team:
+    t = get_team(db, team_id)
+    if user.usn != t.leader_usn:
+        raise HTTPException(403, "Only the team leader can do this")
+    return t
+
+
+def log_audit(db: Session, actor: Optional[User], agent_name: str, action: str,
+              entity_type: str, entity_id: Optional[int], details: str = ""):
+    db.add(AuditLog(
+        actor_id=actor.id if actor else None,
+        actor_name=actor.name if actor else "System",
+        agent_name=agent_name,
+        action=action,
+        entity_type=entity_type,
+        entity_id=entity_id,
+        details=details,
+    ))
+
+
+# ------------------------------------------------------------------ auth
+@app.post("/auth/login")
+def login(body: LoginIn, db: Session = Depends(get_db)):
+    key = body.login.strip()
+    u = db.query(User).filter(
+        (User.usn == key.upper()) | (User.vtu_id == key.upper()) | (User.email == key.lower())
+    ).first()
+    if not u:
+        raise HTTPException(401, "Invalid USN / VTU ID or Aadhaar")
+    if body.aadhaar is not None:
+        norm = body.aadhaar.replace(" ", "").strip()
+        if not norm or norm not in {u.aadhaar, u.alt_aadhaar}:
+            raise HTTPException(401, "Invalid USN / VTU ID or Aadhaar")
+    elif body.password is not None:
+        if not verify_password(body.password, u.password_hash):
+            raise HTTPException(401, "Wrong login or password")
+    else:
+        raise HTTPException(401, "Aadhaar number is required")
+    return {"token": make_token(u.id), "role": u.role, "name": u.name}
+
+
+@app.get("/me")
+def me(u: User = Depends(current_user)):
+    return {"id": u.id, "usn": u.usn, "vtu_id": u.vtu_id, "name": u.name, "email": u.email,
+            "phone": u.phone, "role": u.role, "on_leave": u.on_leave}
+
+
+@app.get("/me/mentees")
+def my_mentees(u: User = Depends(require("teacher", "tg", "ca", "hod", "coordinator")),
+               db: Session = Depends(get_db)):
+    """Return this faculty member's assigned TG mentee list and CA class student list."""
+    def serialize(students):
+        out = []
+        for s in students:
+            att = db.query(Attendance.percent).filter(Attendance.usn == s.usn).all()
+            min_att = min((p for (p,) in att), default=None)
+            out.append({
+                "id": s.id,
+                "usn": s.usn,
+                "name": s.name,
+                "email": s.email,
+                "phone": s.phone,
+                "min_attendance": min_att,
+            })
+        return out
+
+    tg_students = db.query(User).filter(User.role == "student", User.tg_id == u.id).order_by(User.usn).all()
+    ca_students = db.query(User).filter(User.role == "student", User.ca_id == u.id).order_by(User.usn).all()
+    return {
+        "tg_students": serialize(tg_students),
+        "ca_students": serialize(ca_students),
+    }
+
+
+@app.get("/notifications")
+def notifications(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = (db.query(Notification).filter(Notification.user_id == u.id)
+            .order_by(Notification.id.desc()).limit(50).all())
+    return [{"id": n.id, "message": n.message, "created_at": n.created_at, "is_read": n.is_read}
+            for n in rows]
+
+
+# ------------------------------------------------------------------ admin / hackathons
+@app.post("/admin/hackathons")
+def add_hackathon(body: HackathonIn, _: User = Depends(require("hod", "coordinator")),
+                  db: Session = Depends(get_db)):
+    if body.end_date < body.start_date:
+        raise HTTPException(400, "End date is before start date")
+    h = Hackathon(**body.model_dump())
+    db.add(h)
+    db.commit()
+    return {"id": h.id}
+
+
+@app.get("/hackathons")
+def list_hackathons(_: User = Depends(current_user), db: Session = Depends(get_db)):
+    return db.query(Hackathon).order_by(Hackathon.start_date).all()
+
+
+@app.post("/hackathons/preview-pdf")
+async def preview_hackathon_pdf(
+    file: UploadFile = File(...),
+    _: User = Depends(require("student", "hod", "coordinator")),
+):
+    """Extract hackathon metadata from an uploaded PDF without saving yet."""
+    raw = await file.read()
+    return extract_hackathon_from_pdf(raw, file.filename or "hackathon.pdf")
+
+
+@app.post("/hackathons/from-pdf")
+async def create_hackathon_from_pdf(
+    file: UploadFile = File(...),
+    name: Optional[str] = Form(None),
+    organizer: Optional[str] = Form(None),
+    start_date: Optional[date] = Form(None),
+    end_date: Optional[date] = Form(None),
+    semester: Optional[str] = Form(None),
+    _: User = Depends(require("student", "hod", "coordinator")),
+    db: Session = Depends(get_db),
+):
+    """Upload a hackathon brochure/pamphlet PDF to auto-extract details and register the event."""
+    raw = await file.read()
+    meta = extract_hackathon_from_pdf(raw, file.filename or "hackathon.pdf")
+    if name and name.strip():
+        meta["name"] = name.strip()
+    if organizer and organizer.strip():
+        meta["organizer"] = organizer.strip()
+    if start_date:
+        meta["start_date"] = start_date
+    if end_date:
+        meta["end_date"] = end_date
+    elif start_date and meta["end_date"] < start_date:
+        meta["end_date"] = start_date
+    if semester and semester.strip():
+        meta["semester"] = semester.strip()
+    if meta["end_date"] < meta["start_date"]:
+        raise HTTPException(400, "End date is before start date")
+
+    safe_name = (file.filename or "brochure.pdf").replace("/", "_").replace("\\", "_")
+    dest = BROCHURE_DIR / f"{meta['start_date']}_{safe_name}"
+    dest.write_bytes(raw)
+
+    h = Hackathon(
+        name=meta["name"],
+        organizer=meta["organizer"],
+        start_date=meta["start_date"],
+        end_date=meta["end_date"],
+        semester=meta["semester"],
+        brochure_path=str(dest),
+    )
+    db.add(h)
+    db.commit()
+    db.refresh(h)
+    return {
+        "id": h.id, "name": h.name, "organizer": h.organizer,
+        "start_date": h.start_date, "end_date": h.end_date,
+        "semester": h.semester, "brochure_ready": True,
+    }
+
+
+@app.get("/hackathons/{hackathon_id}/brochure")
+def download_brochure(hackathon_id: int, _: User = Depends(current_user), db: Session = Depends(get_db)):
+    h = db.get(Hackathon, hackathon_id)
+    if not h or not h.brochure_path:
+        raise HTTPException(404, "Brochure not uploaded")
+    return FileResponse(h.brochure_path, media_type="application/pdf",
+                        filename=f"{h.name.replace(' ', '_')}_brochure.pdf")
+
+
+@app.get("/staff")
+def list_staff(_: User = Depends(require("teacher", "tg", "ca", "hod")), db: Session = Depends(get_db)):
+    rows = db.query(User).filter(User.role.in_(["teacher", "tg", "ca", "hod"])).order_by(User.name).all()
+    return [{"id": u.id, "name": u.name, "email": u.email, "role": u.role} for u in rows]
+
+
+@app.post("/admin/attendance/upload")
+async def upload_attendance(file: UploadFile = File(...), _: User = Depends(require("hod")),
+                            db: Session = Depends(get_db)):
+    """Excel columns (row 1 = header): usn | subject_code | percent"""
+    wb = load_workbook(io.BytesIO(await file.read()), read_only=True, data_only=True)
+    ws = wb.active
+    subjects = {s.code: s.id for s in db.query(Subject).all()}
+    done, errors = 0, []
+    for i, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
+        if not row or not row[0]:
+            continue
+        usn, code, pct = str(row[0]).strip().upper(), str(row[1]).strip(), row[2]
+        if code not in subjects:
+            errors.append(f"row {i}: unknown subject {code}")
+            continue
+        try:
+            pct = float(pct)
+        except (TypeError, ValueError):
+            errors.append(f"row {i}: bad percent {pct}")
+            continue
+        rec = db.query(Attendance).filter_by(usn=usn, subject_id=subjects[code]).first()
+        if rec:
+            rec.percent = pct
+        else:
+            db.add(Attendance(usn=usn, subject_id=subjects[code], percent=pct))
+        done += 1
+    db.commit()
+    return {"rows_saved": done, "errors": errors}
+
+
+# ------------------------------------------------------------------ teams (student side)
+@app.post("/teams")
+def create_team(body: TeamIn, u: User = Depends(require("student")), db: Session = Depends(get_db)):
+    h = db.get(Hackathon, body.hackathon_id)
+    if not h:
+        raise HTTPException(404, "Hackathon not found")
+    clash = find_overlap(db, u.usn, h.start_date, h.end_date)
+    if clash:
+        raise HTTPException(409, f"You are already in team '{clash.name}' on overlapping dates")
+    t = Team(name=body.name, leader_usn=u.usn, hackathon_id=h.id,
+             start_date=h.start_date, end_date=h.end_date)
+    db.add(t)
+    db.flush()
+    db.add(TeamMember(team_id=t.id, usn=u.usn, status="accepted"))
+    db.commit()
+    return team_view(db, t)
+
+
+@app.post("/teams/{team_id}/invite")
+def invite(team_id: int, body: InviteIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    t = need_leader(db, team_id, u)
+    if t.status != "draft":
+        raise HTTPException(409, "Team already submitted")
+    usn = body.usn.strip().upper()
+    stu = db.query(User).filter(User.usn == usn, User.role == "student").first()
+    if not stu:
+        raise HTTPException(404, f"No student with USN {usn}")
+    clash = find_overlap(db, usn, t.start_date, t.end_date, exclude_team_id=t.id)
+    if clash:
+        raise HTTPException(409, f"{usn} is already in team '{clash.name}' on overlapping dates")
+    m = db.query(TeamMember).filter_by(team_id=t.id, usn=usn).first()
+    if m and m.status in ("invited", "accepted"):
+        raise HTTPException(409, "Already invited")
+    if m:
+        m.status = "invited"
+    else:
+        db.add(TeamMember(team_id=t.id, usn=usn, status="invited"))
+    wf.notify(db, stu.id, f"{u.name} invited you to team '{t.name}'")
+    db.commit()
+    return team_view(db, t)
+
+
+@app.get("/me/invites")
+def my_invites(u: User = Depends(require("student")), db: Session = Depends(get_db)):
+    rows = (db.query(TeamMember, Team).join(Team, Team.id == TeamMember.team_id)
+            .filter(TeamMember.usn == u.usn, TeamMember.status == "invited").all())
+    return [{"team_id": t.id, "team": t.name, "leader_usn": t.leader_usn,
+             "start_date": t.start_date, "end_date": t.end_date} for _, t in rows]
+
+
+@app.post("/teams/{team_id}/respond")
+def respond(team_id: int, body: RespondIn, u: User = Depends(require("student")),
+            db: Session = Depends(get_db)):
+    t = get_team(db, team_id)
+    m = db.query(TeamMember).filter_by(team_id=t.id, usn=u.usn, status="invited").first()
+    if not m:
+        raise HTTPException(404, "No pending invite for you")
+    if body.accept:
+        clash = find_overlap(db, u.usn, t.start_date, t.end_date, exclude_team_id=t.id)
+        if clash:
+            raise HTTPException(409, f"Overlaps with your team '{clash.name}'")
+        m.status = "accepted"
+    else:
+        m.status = "declined"
+    leader = db.query(User).filter(User.usn == t.leader_usn).first()
+    wf.notify(db, leader.id, f"{u.usn} {'accepted' if body.accept else 'declined'} team '{t.name}'")
+    db.commit()
+    return team_view(db, t)
+
+
+@app.patch("/teams/{team_id}/dates")
+def change_dates(team_id: int, body: DatesIn, u: User = Depends(current_user),
+                 db: Session = Depends(get_db)):
+    t = need_leader(db, team_id, u)
+    if t.status in ("completed", "rejected"):
+        raise HTTPException(409, f"Team is {t.status}")
+    if body.end_date < body.start_date:
+        raise HTTPException(400, "End date is before start date")
+    try:
+        wf.change_dates(db, t, body.start_date, body.end_date)
+    except ValueError as e:
+        db.rollback()
+        raise HTTPException(409, str(e))
+    db.commit()
+    return team_view(db, t)
+
+
+@app.post("/teams/{team_id}/submit")
+def submit(team_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    t = need_leader(db, team_id, u)
+    if t.status != "draft":
+        raise HTTPException(409, "Already submitted")
+    # still-pending invites are dropped on submit
+    for m in db.query(TeamMember).filter_by(team_id=t.id, status="invited").all():
+        m.status = "declined"
+    wf.submit_team(db, t)
+    log_audit(db, u, "Workflow Routing Agent", f"Submitted team '{t.name}' ({t.route} route)",
+              "team", t.id, f"Stage: {wf.current_stage(t)}; Dates: {t.start_date} to {t.end_date}")
+    db.commit()
+    return team_view(db, t)
+
+
+@app.get("/teams/{team_id}")
+def get_team_view(team_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    return team_view(db, get_team(db, team_id))
+
+
+@app.get("/me/teams")
+def my_teams(u: User = Depends(require("student")), db: Session = Depends(get_db)):
+    ts = (db.query(Team).join(TeamMember, TeamMember.team_id == Team.id)
+          .filter(TeamMember.usn == u.usn, TeamMember.status.in_(["accepted", "rejected"])).all())
+    return [team_view(db, t) for t in ts]
+
+
+@app.get("/teams/{team_id}/letter")
+def letter(team_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    t = get_team(db, team_id)
+    if not t.letter_path:
+        raise HTTPException(404, "Letter not generated yet")
+    return FileResponse(t.letter_path, media_type="application/pdf", filename=f"{t.name}-letter.pdf")
+
+
+# ------------------------------------------------------------------ approvers
+@app.get("/approvals/pending")
+def pending(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = (db.query(Approval).filter(Approval.assignee_id == u.id,
+                                      Approval.status.in_(["pending", "meet_in_person"])).all())
+    out = []
+    for a in rows:
+        t = db.get(Team, a.team_id)
+        out.append({"approval_id": a.id, "stage": a.stage, "status": a.status,
+                    "subjects": a.subjects, "usns": a.usns,
+                    "forwarded": a.original_assignee_id != a.assignee_id,
+                    "team": team_view(db, t)})
+    return out
+
+
+@app.post("/approvals/{approval_id}/decide")
+def decide(approval_id: int, body: DecisionIn, u: User = Depends(current_user),
+           db: Session = Depends(get_db)):
+    a = db.get(Approval, approval_id)
+    if not a:
+        raise HTTPException(404, "Approval not found")
+    if a.assignee_id != u.id:
+        raise HTTPException(403, "This request is not assigned to you")
+    if a.status not in ("pending", "meet_in_person"):
+        raise HTTPException(409, f"Already {a.status}")
+    if body.decision not in ("approve", "reject", "meet_in_person"):
+        raise HTTPException(400, "decision must be approve, reject or meet_in_person")
+    if body.decision == "meet_in_person" and a.stage not in ("hod", "tg", "ca"):
+        raise HTTPException(400, "Only HOD, TG or CA can ask for an in-person meeting")
+    t = db.get(Team, a.team_id)
+    wf.decide(db, t, a, body.decision, body.comment, [x.upper() for x in body.reject_usns])
+    log_audit(db, u, "Human Checkpoint Agent", f"{a.stage.upper()} decision: {body.decision}",
+              "team", t.id, f"Team '{t.name}' -> status={t.status}. {body.comment}".strip())
+    db.commit()
+    return team_view(db, t)
+
+
+@app.post("/teams/{team_id}/hod-override")
+def hod_override(team_id: int, body: OverrideIn, u: User = Depends(require("hod")),
+                 db: Session = Depends(get_db)):
+    t = get_team(db, team_id)
+    if t.status != "in_review":
+        raise HTTPException(409, "Team is not under review")
+    try:
+        wf.hod_override(db, t, body.usn.upper())
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    log_audit(db, u, "Policy Exception Agent", f"HOD Override for {body.usn.upper()}",
+              "team", t.id, f"Cleared attendance/hackathon block on team '{t.name}'")
+    db.commit()
+    return team_view(db, t)
+
+
+@app.post("/me/leave")
+def leave(body: LeaveIn, u: User = Depends(require("teacher", "tg", "ca", "hod")),
+          db: Session = Depends(get_db)):
+    u.on_leave, u.substitute_id = body.on_leave, body.substitute_id
+    wf.reroute_for_leave(db, u)
+    db.commit()
+    return {"on_leave": u.on_leave, "substitute_id": u.substitute_id}
+
+
+# ------------------------------------------------------------------ certificates + coordinator
+@app.post("/teams/{team_id}/certificates")
+def upload_certificate(team_id: int, file: UploadFile = File(...), usn: Optional[str] = Form(None),
+                       u: User = Depends(require("student")), db: Session = Depends(get_db)):
+    t = get_team(db, team_id)
+    if t.status != "approved":
+        raise HTTPException(409, "Team is not approved yet")
+    target = (usn or u.usn).upper()
+    if target != u.usn and u.usn != t.leader_usn:
+        raise HTTPException(403, "Only the leader can upload for someone else")
+    if not db.query(TeamMember).filter_by(team_id=t.id, usn=target, status="accepted").first():
+        raise HTTPException(404, "That USN is not an active member of this team")
+    dest = CERT_DIR / f"team{t.id}_{target}_{file.filename.replace('/', '_')}"
+    with open(dest, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    cert = db.query(Certificate).filter_by(team_id=t.id, usn=target).first()
+    if cert:
+        cert.filename, cert.path = file.filename, str(dest)
+    else:
+        db.add(Certificate(team_id=t.id, usn=target, filename=file.filename, path=str(dest)))
+    for c in db.query(User).filter(User.role == "coordinator").all():
+        wf.notify(db, c.id, f"Certificate uploaded: {target} ({t.name})")
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/teams/{team_id}/certificates/{usn}")
+def download_certificate(team_id: int, usn: str, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if u.role == "student":
+        member = db.query(TeamMember).filter_by(team_id=team_id, usn=u.usn).first()
+        if not member:
+            raise HTTPException(403, "Not in this team")
+    cert = db.query(Certificate).filter_by(team_id=team_id, usn=usn.upper()).first()
+    if not cert or not cert.path:
+        raise HTTPException(404, "Certificate not found")
+    return FileResponse(cert.path, filename=cert.filename or f"{usn}_certificate.pdf")
+
+
+@app.get("/coordinator/teams")
+def coordinator_teams(_: User = Depends(require("coordinator", "hod")), db: Session = Depends(get_db)):
+    """Tracking page: every approved/completed team with members and certificate status."""
+    out = []
+    for t in db.query(Team).filter(Team.status.in_(["approved", "completed"])).all():
+        v = team_view(db, t)
+        certs = {c.usn for c in db.query(Certificate).filter_by(team_id=t.id)}
+        v["members"] = [dict(m, certificate=m["usn"] in certs) for m in v["members"]
+                        if m["status"] == "accepted"]
+        out.append(v)
+    return out
+
+
+@app.post("/coordinator/teams/{team_id}/complete")
+def complete(team_id: int, _: User = Depends(require("coordinator")), db: Session = Depends(get_db)):
+    t = get_team(db, team_id)
+    if t.status != "approved":
+        raise HTTPException(409, "Team is not in approved state")
+    have = {c.usn for c in db.query(Certificate).filter_by(team_id=t.id)}
+    missing = [m.usn for m in wf.active_members(db, t) if m.usn not in have]
+    if missing:
+        raise HTTPException(409, f"Certificates missing for: {', '.join(missing)}")
+    t.status = "completed"
+    db.commit()
+    return team_view(db, t)
+
+
+# ------------------------------------------------------------------ HST-01 Multi-Agent Workflows
+INSTITUTIONAL_POLICIES = [
+    {
+        "id": "POL-HACK-85",
+        "category": "event_permission",
+        "title": "Hackathon & Event Attendance Policy",
+        "rule": "Students with >=85% attendance in all subjects follow Fast Route (Subject Teachers -> TG -> CA -> HOD). Below 85% or >2 hackathons/semester requires TG & CA in-person clearance first. Max 2 hackathons per semester unless HOD overrides.",
+    },
+    {
+        "id": "POL-GRIEV-01",
+        "category": "student_grievance",
+        "title": "Student Grievance Redressal Policy",
+        "rule": "Academic, attendance, lab, or campus grievances are triaged to the student's Teacher Guardian (TG) / Class Advisor (CA) for initial resolution within 48 hours, with escalation to HOD if unresolved.",
+    },
+    {
+        "id": "POL-PURCH-10K",
+        "category": "purchase_approval",
+        "title": "Departmental Purchase & Reimbursement Policy",
+        "rule": "Purchases/reimbursements <= Rs. 10,000 (components, travel, registration) are reviewed by the Technical Coordinator; amounts > Rs. 10,000 require HOD financial sign-off.",
+    },
+]
+
+
+def _classify_request(title: str, description: str, amount: Optional[float], hint: Optional[str]) -> str:
+    if hint in ("event_permission", "student_grievance", "purchase_approval"):
+        return hint
+    text = f"{title} {description}".lower()
+    if amount is not None and amount > 0:
+        return "purchase_approval"
+    if re.search(r"\b(purchase|buy|reimburse|reimbursement|budget|cost|rupees?|rs|inr|invoice|hardware|component|bill)\b", text):
+        return "purchase_approval"
+    if re.search(r"\b(grievance|complaint|issue|problem|harass|unfair|marks|lab pc|wifi|hostel|delay|connectivity)\b", text):
+        return "student_grievance"
+    return "event_permission"
+
+
+def _policy_for(category: str) -> str:
+    for p in INSTITUTIONAL_POLICIES:
+        if p["category"] == category:
+            return f"[{p['id']}] {p['title']}: {p['rule']}"
+    return INSTITUTIONAL_POLICIES[0]["rule"]
+
+
+def _assign_request(db: Session, u: User, category: str, amount: Optional[float]) -> User:
+    if category == "purchase_approval":
+        if (amount or 0) > 10000:
+            return db.query(User).filter(User.role == "hod").first()
+        return db.query(User).filter(User.role == "coordinator").first() or db.query(User).filter(User.role == "hod").first()
+    if category == "student_grievance":
+        if u.tg_id:
+            return db.get(User, u.tg_id)
+        if u.ca_id:
+            return db.get(User, u.ca_id)
+        return db.query(User).filter(User.role == "hod").first()
+    return db.query(User).filter(User.role == "coordinator").first() or db.query(User).filter(User.role == "hod").first()
+
+
+def _req_view(db: Session, r: InstitutionalRequest) -> dict:
+    req_user = db.get(User, r.requester_id)
+    assignee = db.get(User, r.assigned_to_id)
+    return {
+        "id": r.id,
+        "category": r.category,
+        "title": r.title,
+        "description": r.description,
+        "amount": r.amount,
+        "policy_matched": r.policy_matched,
+        "status": r.status,
+        "decision_comment": r.decision_comment,
+        "created_at": r.created_at,
+        "decided_at": r.decided_at,
+        "requester_name": req_user.name if req_user else None,
+        "requester_usn": req_user.usn if req_user else None,
+        "assigned_to_id": r.assigned_to_id,
+        "assigned_to_name": assignee.name if assignee else None,
+        "assigned_to_role": assignee.role if assignee else None,
+    }
+
+
+@app.get("/policies")
+def list_policies(_: User = Depends(current_user)):
+    return INSTITUTIONAL_POLICIES
+
+
+@app.post("/requests")
+def create_institutional_request(body: RequestIn, u: User = Depends(current_user),
+                                 db: Session = Depends(get_db)):
+    category = _classify_request(body.title, body.description, body.amount, body.category)
+    policy = _policy_for(category)
+    assignee = _assign_request(db, u, category, body.amount)
+    r = InstitutionalRequest(
+        requester_id=u.id,
+        category=category,
+        title=body.title.strip(),
+        description=body.description.strip(),
+        amount=body.amount,
+        policy_matched=policy,
+        assigned_to_id=assignee.id,
+        status="pending",
+    )
+    db.add(r)
+    db.flush()
+    log_audit(db, u, "Classification & Policy Agent", f"Classified as {category}",
+              "request", r.id, f"Matched {policy[:70]}... Assigned to {assignee.name} ({assignee.role.upper()})")
+    wf.notify(db, assignee.id, f"New {category.replace('_', ' ')} assigned to you: {r.title}")
+    db.commit()
+    return _req_view(db, r)
+
+
+@app.get("/requests")
+def list_institutional_requests(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if u.role == "student":
+        rows = (db.query(InstitutionalRequest)
+                .filter(InstitutionalRequest.requester_id == u.id)
+                .order_by(InstitutionalRequest.id.desc()).all())
+    elif u.role in ("hod", "coordinator"):
+        rows = db.query(InstitutionalRequest).order_by(InstitutionalRequest.id.desc()).all()
+    else:
+        rows = (db.query(InstitutionalRequest)
+                .filter((InstitutionalRequest.assigned_to_id == u.id) | (InstitutionalRequest.requester_id == u.id))
+                .order_by(InstitutionalRequest.id.desc()).all())
+    return [_req_view(db, r) for r in rows]
+
+
+@app.post("/requests/{req_id}/decide")
+def decide_institutional_request(req_id: int, body: RequestDecisionIn,
+                                 u: User = Depends(require("teacher", "tg", "ca", "hod", "coordinator")),
+                                 db: Session = Depends(get_db)):
+    r = db.get(InstitutionalRequest, req_id)
+    if not r:
+        raise HTTPException(404, "Request not found")
+    if r.assigned_to_id != u.id and u.role != "hod":
+        raise HTTPException(403, "This request is not assigned to you")
+    if body.decision not in ("approve", "reject", "meet_in_person"):
+        raise HTTPException(400, "decision must be approve, reject or meet_in_person")
+    r.status = {"approve": "approved", "reject": "rejected", "meet_in_person": "meet_in_person"}[body.decision]
+    r.decision_comment = body.comment
+    r.decided_at = datetime.utcnow()
+    log_audit(db, u, "Human Checkpoint Agent", f"Request #{r.id} -> {r.status}",
+              "request", r.id, f"{r.title}. {body.comment}".strip())
+    wf.notify(db, r.requester_id, f"Your {r.category.replace('_', ' ')} '{r.title}' was marked {r.status}.")
+    db.commit()
+    return _req_view(db, r)
+
+
+@app.get("/audit-logs")
+def list_audit_logs(_: User = Depends(current_user), db: Session = Depends(get_db)):
+    rows = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(100).all()
+    return [{
+        "id": a.id,
+        "actor_name": a.actor_name,
+        "agent_name": a.agent_name,
+        "action": a.action,
+        "entity_type": a.entity_type,
+        "entity_id": a.entity_id,
+        "details": a.details,
+        "created_at": a.created_at,
+    } for a in rows]

@@ -1,56 +1,353 @@
-import { useEffect, useState } from "react";
-import { api } from "./api.js";
-import Tracker from "./Tracker.jsx";
-
-const blank = { team_name: "", event_name: "", organizer: "", event_type: "OTHER", mode: "OFFLINE", venue: "",
-  start_date: "", end_date: "", description: "", financial_support_requested: false, amount_requested: "" };
+import { useState } from "react";
+import { api } from "./api";
+import { downloadFile, Form, Status, Track, useAction, useData } from "./ui";
 
 export default function Student({ me }) {
-  const [apps, setApps] = useState([]), [f, setF] = useState(blank), [members, setMembers] = useState([]);
-  const [usn, setUsn] = useState(""), [msg, setMsg] = useState(null);
-  const load = () => api("/events/").then(setApps);
-  useEffect(() => { load(); }, []);
-  const set = (k) => (e) => setF({ ...f, [k]: e.target.type === "checkbox" ? e.target.checked : e.target.value });
+  const [teams, reloadTeams, error] = useData("/me/teams");
+  const [invites, reloadInvites] = useData("/me/invites");
+  const [showNew, setShowNew] = useState(false);
+  const [pdfFile, setPdfFile] = useState(null);
+  const [teamName, setTeamName] = useState("");
+  const [eventName, setEventName] = useState("");
+  const [organizer, setOrganizer] = useState("");
+  const [startDate, setStartDate] = useState("");
+  const [endDate, setEndDate] = useState("");
+  const [run, note, busy] = useAction(() => Promise.all([reloadTeams(), reloadInvites()]));
 
-  const addMember = async () => {
-    try {
-      const r = await api(`/events/verify-usn/?usn=${encodeURIComponent(usn)}`);
-      if (r.usn === me.usn || members.some((m) => m.usn === r.usn)) return setMsg({ err: "Already in team" });
-      setMembers([...members, r]); setUsn(""); setMsg(null);
-    } catch { setMsg({ err: "USN not found" }); }
+  const onPickPdf = (file) => {
+    if (!file) return;
+    setPdfFile(file);
+    const body = new FormData();
+    body.append("file", file);
+    run(async () => {
+      const meta = await api("/hackathons/preview-pdf", body);
+      setEventName(meta.name || "");
+      setOrganizer(meta.organizer || "");
+      setStartDate(meta.start_date || "");
+      setEndDate(meta.end_date || meta.start_date || "");
+    }, "Details extracted from PDF — review and create your team");
   };
-  const submit = async (e) => {
+
+  const createTeamFromPdf = (e) => {
     e.preventDefault();
-    try {
-      await api("/events/", { method: "POST", body: { ...f, member_usns: members.map((m) => m.usn) } });
-      setF(blank); setMembers([]); setMsg({ ok: "Application submitted" }); load();
-    } catch (er) {
-      const x = er.data?.ineligible;
-      setMsg({ err: er.message + (x ? ": " + Object.entries(x).map(([u, r]) => `${u} (${r.join("; ")})`).join(" | ") : "") });
-    }
+    if (!pdfFile) return;
+    run(async () => {
+      const body = new FormData();
+      body.append("file", pdfFile);
+      body.append("name", eventName);
+      body.append("organizer", organizer);
+      body.append("start_date", startDate);
+      body.append("end_date", endDate);
+      const hack = await api("/hackathons/from-pdf", body);
+      await api("/teams", { name: teamName, hackathon_id: hack.id });
+      setShowNew(false);
+      setPdfFile(null);
+      setTeamName("");
+      setEventName("");
+      setOrganizer("");
+      setStartDate("");
+      setEndDate("");
+    }, "Team created! Now invite your teammates by USN.");
   };
+
   return (
-    <div className="grid">
-      <form className="card" onSubmit={submit}>
-        <h2>New external event application</h2>
-        <input placeholder="Team name" value={f.team_name} onChange={set("team_name")} required />
-        <input placeholder="Event name" value={f.event_name} onChange={set("event_name")} required />
-        <input placeholder="Organizer" value={f.organizer} onChange={set("organizer")} required />
-        <div className="row"><input type="date" value={f.start_date} onChange={set("start_date")} required />
-          <input type="date" value={f.end_date} onChange={set("end_date")} required /></div>
-        <div className="row"><select value={f.mode} onChange={set("mode")}><option>OFFLINE</option><option>ONLINE</option></select>
-          <input placeholder="Venue" value={f.venue} onChange={set("venue")} /></div>
-        <textarea placeholder="Description" value={f.description} onChange={set("description")} />
-        <label><input type="checkbox" checked={f.financial_support_requested} onChange={set("financial_support_requested")} /> Request financial support</label>
-        {f.financial_support_requested && <input type="number" placeholder="Amount (₹)" value={f.amount_requested} onChange={set("amount_requested")} />}
-        <h3>Team (you are the lead: {me.usn})</h3>
-        <div className="row"><input placeholder="Member USN" value={usn} onChange={(e) => setUsn(e.target.value)} />
-          <button type="button" onClick={addMember}>Verify & add</button></div>
-        <ul>{members.map((m) => <li key={m.usn}>{m.usn} — {m.name} ({m.class})</li>)}</ul>
-        {msg?.err && <div className="err">{msg.err}</div>}{msg?.ok && <div className="ok">{msg.ok}</div>}
-        <button>Submit application</button>
-      </form>
-      <div><h2>My applications</h2>{apps.length ? apps.map((a) => <Tracker key={a.id} app={a} />) : <p className="muted">None yet.</p>}</div>
-    </div>
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Hackathon Requests</h1>
+          <p>Upload your hackathon PDF, invite teammates by USN, and track approvals</p>
+        </div>
+        <button onClick={() => setShowNew((s) => !s)}>
+          {showNew ? "Close Form" : "+ Request Hackathon Permission"}
+        </button>
+      </div>
+
+      {note}
+      {error && <p className="msg bad">{error}</p>}
+
+      {invites.map((i) => (
+        <section className="card" key={i.team_id}>
+          <div className="card-head">
+            <div>
+              <h2>Team Invite: {i.team}</h2>
+              <p className="meta">Leader: <strong>{i.leader_usn}</strong> · {i.start_date} to {i.end_date}</p>
+            </div>
+            <Status value="invited" />
+          </div>
+          <p className="meta">Approving this invite automatically attaches your USN, name, email, phone, and subject attendance.</p>
+          <div className="actions">
+            <button onClick={() => run(() => api(`/teams/${i.team_id}/respond`, { accept: true }), "Invite accepted")}>Accept Invite</button>
+            <button className="plain" onClick={() => run(() => api(`/teams/${i.team_id}/respond`, { accept: false }), "Invite declined")}>Decline</button>
+          </div>
+        </section>
+      ))}
+
+      {showNew && (
+        <section className="card">
+          <div className="card-head">
+            <div>
+              <h2>New Hackathon Permission Request</h2>
+              <p className="meta">Upload the hackathon brochure or invitation PDF to auto-fill event details</p>
+            </div>
+          </div>
+
+          <div className="pdf-drop">
+            <strong>1. Upload Hackathon Brochure / Invitation PDF</strong>
+            <p>{pdfFile ? `Selected: ${pdfFile.name}` : "Event name, organizer, and dates are extracted automatically."}</p>
+            <input
+              type="file"
+              accept=".pdf"
+              aria-label="Hackathon PDF"
+              required
+              onChange={(e) => onPickPdf(e.target.files[0])}
+            />
+          </div>
+
+          <form onSubmit={createTeamFromPdf}>
+            <div className="grid-2">
+              <label>
+                Team Name
+                <input value={teamName} onChange={(e) => setTeamName(e.target.value)} placeholder="e.g. TechSiege Squad" required />
+              </label>
+              <label>
+                Hackathon / Event Name
+                <input value={eventName} onChange={(e) => setEventName(e.target.value)} placeholder="Auto-filled from PDF" required />
+              </label>
+              <label>
+                Organizing Institution
+                <input value={organizer} onChange={(e) => setOrganizer(e.target.value)} placeholder="Auto-filled from PDF" />
+              </label>
+              <div className="row" style={{ margin: 0 }}>
+                <label>
+                  Start Date
+                  <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} required />
+                </label>
+                <label>
+                  End Date
+                  <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} required />
+                </label>
+              </div>
+            </div>
+            <div className="actions">
+              <button disabled={!pdfFile || busy}>{busy ? "Creating..." : "Create Team"}</button>
+              <button type="button" className="plain" onClick={() => setShowNew(false)}>Cancel</button>
+            </div>
+          </form>
+        </section>
+      )}
+
+      {teams.length === 0 && !showNew && (
+        <section className="card">
+          <p className="meta">No hackathon teams yet. Click <strong>+ Request Hackathon Permission</strong> above to start.</p>
+        </section>
+      )}
+
+      {teams.map((t) => {
+        const leader = t.leader_usn === me.usn;
+        const mine = t.members.find((m) => m.usn === me.usn);
+        return (
+          <section className="card" key={t.id}>
+            <div className="card-head">
+              <div>
+                <h2>{t.name} <Status value={t.status} /></h2>
+                <p className="meta">
+                  {t.hackathon}{t.organizer ? ` · ${t.organizer}` : ""} · <strong>{t.start_date}</strong> to <strong>{t.end_date}</strong>
+                </p>
+              </div>
+              <div className="actions" style={{ marginTop: 0 }}>
+                {t.brochure_ready && (
+                  <button className="plain sm" onClick={() => run(() => downloadFile(`/hackathons/${t.hackathon_id}/brochure`, `${t.hackathon}-brochure.pdf`))}>
+                    Brochure PDF
+                  </button>
+                )}
+                {t.letter_ready && (
+                  <button className="sm" onClick={() => run(() => downloadFile(`/teams/${t.id}/letter`, `${t.name}-permission-letter.pdf`), "2-page permission letter downloaded")}>
+                    Download 2-Page Permission Letter
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <Track team={t} />
+
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Student</th>
+                    <th>USN</th>
+                    <th>Contact</th>
+                    <th>Min Attendance</th>
+                    <th>Status & Eligibility</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {t.members.map((m) => (
+                    <tr key={m.usn}>
+                      <td><strong>{m.name || m.usn}</strong>{m.usn === t.leader_usn ? " (Leader)" : ""}</td>
+                      <td>{m.usn}</td>
+                      <td>{m.phone || "-"}<small>{m.email || ""}</small></td>
+                      <td>
+                        {m.min_attendance != null ? (
+                          <span className={`att-val ${m.min_attendance >= 85 ? "ok" : "low"}`}>{m.min_attendance}%</span>
+                        ) : "N/A"}
+                      </td>
+                      <td>
+                        <Status value={m.status} />
+                        {m.flag && m.flag !== "ok" && <> <Status value={m.flag} /></>}
+                        {m.reason && <small style={{ color: "var(--muted)", display: "block" }}>{m.reason}</small>}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {t.approvals.filter((a) => a.comment || a.status === "meet_in_person").map((a) => (
+              <p key={a.id} className={a.status === "meet_in_person" ? "msg warn" : "msg"}>
+                <strong>{a.stage.toUpperCase()}:</strong> {a.status === "meet_in_person" ? "Meet in person requested. " : ""}{a.comment}
+              </p>
+            ))}
+
+            {leader && t.status === "draft" && (
+              <>
+                <Form
+                  label="Send Invite"
+                  fields={[["usn", "Invite Teammate by USN (e.g. 4CB24CS023)"]]}
+                  onSubmit={(v, form) => run(async () => { await api(`/teams/${t.id}/invite`, v); form.reset(); }, "Invite sent to teammate's dashboard")}
+                />
+                <div className="actions">
+                  <button onClick={() => confirm("Submit for approval? Pending invites will be dropped.") &&
+                    run(() => api(`/teams/${t.id}/submit`, null, "POST"), "Submitted for approval")}>
+                    Submit for Approval
+                  </button>
+                </div>
+              </>
+            )}
+
+            {leader && !["completed", "rejected"].includes(t.status) && (
+              <details>
+                <summary>Change hackathon dates (restarts approvals & alerts CA, TG & subject teachers)</summary>
+                <Form
+                  label="Update Dates"
+                  fields={[["start_date", "New Start Date", "date"], ["end_date", "New End Date", "date"]]}
+                  onSubmit={(v) => run(() => api(`/teams/${t.id}/dates`, v, "PATCH"), "Dates updated and faculty alerted")}
+                />
+              </details>
+            )}
+
+            {t.status === "approved" && mine?.status === "accepted" && (
+              <div className="pdf-drop" style={{ marginTop: 14, marginBottom: 0 }}>
+                <strong>Upload Post-Event Hackathon Certificate</strong>
+                <p>Submit your certificate so the Technical Coordinator can mark this hackathon completed.</p>
+                <input
+                  type="file"
+                  accept=".pdf,.png,.jpg,.jpeg"
+                  onChange={(e) => {
+                    if (!e.target.files[0]) return;
+                    const body = new FormData();
+                    body.append("file", e.target.files[0]);
+                    run(() => api(`/teams/${t.id}/certificates`, body), "Certificate sent to Technical Coordinator");
+                    e.target.value = "";
+                  }}
+                />
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </>
+  );
+}
+
+export function StudentRequests() {
+  const [requests, reload, error] = useData("/requests");
+  const [run, note, busy] = useAction(reload);
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [category, setCategory] = useState("");
+  const [amount, setAmount] = useState("");
+
+  const submitRequest = (e) => {
+    e.preventDefault();
+    run(async () => {
+      await api("/requests", {
+        title,
+        description,
+        category: category || null,
+        amount: amount ? Number(amount) : null,
+      });
+      setTitle("");
+      setDescription("");
+      setCategory("");
+      setAmount("");
+    }, "Request classified, policy matched, and routed to reviewer");
+  };
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <h1>Grievances, Purchases & Event Requests</h1>
+          <p>Multi-Agent AI automatically classifies your request, retrieves policy, and assigns the reviewer</p>
+        </div>
+      </div>
+
+      {note}
+      {error && <p className="msg bad">{error}</p>}
+
+      <section className="card">
+        <h2>Submit Institutional Request</h2>
+        <p className="meta">Leave Category on Auto-Classify to let the Classification Agent route it automatically.</p>
+        <form onSubmit={submitRequest} style={{ marginTop: 12 }}>
+          <div className="grid-2">
+            <label>
+              Request Title
+              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Lab WiFi issue or Raspberry Pi purchase" required />
+            </label>
+            <label>
+              Category (optional)
+              <select value={category} onChange={(e) => setCategory(e.target.value)}>
+                <option value="">Auto-Classify via Agent</option>
+                <option value="student_grievance">Student Grievance</option>
+                <option value="purchase_approval">Purchase / Reimbursement Approval</option>
+                <option value="event_permission">Event Permission</option>
+              </select>
+            </label>
+            <label>
+              Estimated Amount (Rs., if purchase)
+              <input type="number" min="0" step="1" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="Optional" />
+            </label>
+          </div>
+          <label style={{ marginTop: 8 }}>
+            Description
+            <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Describe your grievance, purchase justification, or event details..." required />
+          </label>
+          <div className="actions">
+            <button disabled={busy}>{busy ? "Classifying & Routing..." : "Submit Request"}</button>
+          </div>
+        </form>
+      </section>
+
+      {requests.map((r) => (
+        <section className="card" key={r.id}>
+          <div className="card-head">
+            <div>
+              <h2>{r.title} <Status value={r.status} /></h2>
+              <p className="meta">
+                Category: <strong>{r.category.replace("_", " ")}</strong>
+                {r.amount ? <> · Amount: <strong>Rs. {r.amount}</strong></> : null}
+                {" · "}Assigned to: <strong>{r.assigned_to_name}</strong> ({r.assigned_to_role?.toUpperCase()})
+              </p>
+            </div>
+          </div>
+          <p style={{ margin: "6px 0 10px" }}>{r.description}</p>
+          <p className="msg"><strong>Policy Applied:</strong> {r.policy_matched}</p>
+          {r.decision_comment && (
+            <p className="msg warn"><strong>Reviewer Comment:</strong> {r.decision_comment}</p>
+          )}
+        </section>
+      ))}
+    </>
   );
 }

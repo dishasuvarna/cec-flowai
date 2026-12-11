@@ -1,12 +1,18 @@
-let token = sessionStorage.getItem("access") || "";
-export const setToken = (t) => { token = t; t ? sessionStorage.setItem("access", t) : sessionStorage.removeItem("access"); };
-export async function api(path, opts = {}) {
-  const res = await fetch("/api" + path, {
-    ...opts,
-    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-    body: opts.body ? JSON.stringify(opts.body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error || data.detail || res.statusText), { data, status: res.status });
-  return data;
+const BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
+export const token = {
+  get: () => localStorage.getItem("token"),
+  set: (t) => (t ? localStorage.setItem("token", t) : localStorage.removeItem("token")),
+};
+export async function api(path, body, method = body ? "POST" : "GET") {
+  const form = body instanceof FormData;
+  const headers = {};
+  if (token.get()) headers.Authorization = `Bearer ${token.get()}`;
+  if (body && !form) headers["Content-Type"] = "application/json";
+  const res = await fetch(BASE + path, { method, headers, body: form ? body : body && JSON.stringify(body) });
+  if (!res.ok) {
+    if (res.status === 401 && path !== "/auth/login") { token.set(null); location.reload(); }
+    const e = await res.json().catch(() => ({}));
+    throw new Error(typeof e.detail === "string" ? e.detail : "Request failed. Check the fields and try again.");
+  }
+  return res.headers.get("content-type")?.includes("pdf") ? res.blob() : res.json();
 }

@@ -1,13 +1,13 @@
-Django>=5.0,<5.2
-djangorestframework>=3.15
-djangorestframework-simplejwt>=5.3
-django-cors-headers>=4.3
-psycopg[binary]>=3.1
-# optional: pgvector>=0.3 (semantic RAG), anthropic (LLM provider)
-python-dotenv>=1.0        # if you want a backend/.env file loaded automatically
-anthropic>=0.40           # only if you set LLM_PROVIDER=anthropic for the AI agents
-gunicorn>=22.0            # production server, instead of runserver
-whitenoise>=6.6           # serve static files (needs a settings.py change too)
-pgvector>=0.3
-reportlab>=4.0          # OD letter PDF
-qrcode[pil]>=7.4        # QR code on the OD letter
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+pyjwt==2.10.1
+python-multipart==0.0.20
+openpyxl==3.1.5
+reportlab==4.2.5
+pdfplumber
+python-dotenv==1.0.1
+apscheduler==3.10.4
+pytest==8.3.4
+httpx==0.28.1
