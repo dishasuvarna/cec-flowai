@@ -18,6 +18,9 @@ class ApprovalStep(models.Model):
     context = models.CharField(max_length=100, blank=True)  # e.g. subject codes
     is_conditional = models.BooleanField(default=False)
     acted_at = models.DateTimeField(null=True, blank=True)
+    pending_since = models.DateTimeField(null=True, blank=True)    # SLA clock starts when the step opens
+    reminder_sent_at = models.DateTimeField(null=True, blank=True)
+    escalated_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["stage", "id"]

@@ -21,6 +21,7 @@ class EventApplication(models.Model):
     amount_requested = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.IN_REVIEW)
     ai_advisory = models.JSONField(default=dict, blank=True)
+    validator_checks = models.JSONField(default=list, blank=True)  # deterministic checks (lead time, hostel, device)
     created_at = models.DateTimeField(auto_now_add=True)
 
 
@@ -31,6 +32,8 @@ class TeamMember(models.Model):
     attendance_snapshot = models.JSONField(default=dict)
     eligible = models.BooleanField(default=False)
     ineligible_reasons = models.JSONField(default=list)
+    attendance_band = models.CharField(max_length=10, default="CLEAR")  # CLEAR | WARN | ESCALATE | BLOCK
+    attendance_flags = models.JSONField(default=list)  # source mismatches, warnings
 
     class Meta:
         unique_together = ("application", "student")

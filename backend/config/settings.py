@@ -42,7 +42,9 @@ AUTH_USER_MODEL = "accounts.User"
 from urllib.parse import urlparse, parse_qsl, unquote
 
 _url = os.environ.get("DATABASE_URL")
-if _url:
+if os.environ.get("DB_ENGINE") == "sqlite":   # local dev / CI without Postgres
+    DATABASES = {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": BASE_DIR / "db.sqlite3"}}
+elif _url:
     _u = urlparse(_url)
     DATABASES = {"default": {
         "ENGINE": "django.db.backends.postgresql",
@@ -88,7 +90,21 @@ POLICY = {
     "DEAN_REQUIRED_ABOVE_AMOUNT": 0,      # financial support > this => Dean step
     "PRINCIPAL_REQUIRED_ABOVE_AMOUNT": 0, # financial support > this => Principal step
     "MAX_TEAM_SIZE": 6,
+    # Attendance bands (HST-01 blueprint s.6 step 2). "bands": >=CLEAR ok, WARN..CLEAR warns, <WARN escalates to Dean.
+    # "strict": the old rule, every member must meet MIN_ATTENDANCE_PERCENT / MIN_SUBJECT_ATTENDANCE_PERCENT.
+    "ATTENDANCE_MODE": os.environ.get("ATTENDANCE_MODE", "bands"),
+    "ATTENDANCE_CLEAR_PERCENT": 85.0,     # PLACEHOLDER - confirm with the autonomous scheme
+    "ATTENDANCE_WARN_PERCENT": 75.0,      # PLACEHOLDER - below this the Dean must approve
+    "ATTENDANCE_BLOCK_BELOW": None,       # optional hard floor (e.g. 65.0); None = never auto-block in bands mode
+    "SNAPSHOT_MISMATCH_TOLERANCE": 1.0,   # percentage points before two sources count as disagreeing
+    # Validator checks
+    "MIN_LEAD_WORKING_DAYS": 3,           # PLACEHOLDER lead time in office working days (office closed Sat/Sun)
+    "HOSTEL_OUTPASS_DAYS": 2,             # Hostel Rules 12.08.2016: apply to the Warden at least 2 days prior
+    # SLA per approver role, in hours. Reminder after 1x, escalation after 2x. PLACEHOLDERS.
+    "SLA_HOURS": {"default": 48, "SUBJECT_FACULTY": 24, "CLASS_ADVISOR": 24},
 }
+COLLEGE_NAME = "Canara Engineering College"
+PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8000")  # used in the QR code on OD letters
 IMS_PROVIDER = os.environ.get("IMS_PROVIDER", "mock")   # "mock" | "real" (future)
 LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "mock")   # "mock" | "anthropic"
 LLM_MODEL = os.environ.get("LLM_MODEL", "")

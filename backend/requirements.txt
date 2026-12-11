@@ -9,3 +9,5 @@ anthropic>=0.40           # only if you set LLM_PROVIDER=anthropic for the AI ag
 gunicorn>=22.0            # production server, instead of runserver
 whitenoise>=6.6           # serve static files (needs a settings.py change too)
 pgvector>=0.3
+reportlab>=4.0          # OD letter PDF
+qrcode[pil]>=7.4        # QR code on the OD letter

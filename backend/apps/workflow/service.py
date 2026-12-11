@@ -17,7 +17,7 @@ from django.utils import timezone
 from apps.academics.models import ClassAdvisorMapping, MentorMapping, RoleAssignment, TimetableEntry
 from apps.audit.models import AuditLog
 from apps.audit.service import log
-from apps.notifications.service import notify_parents
+from apps.notifications.service import notify_od_staff, notify_parents
 from .models import ApprovalStep
 
 S = ApprovalStep.Status
@@ -31,13 +31,16 @@ FLOW = [
     (5, "TECH_COORD", "Technical Coordinator"),
     (6, "MENTOR", "Mentor"),
     (7, "HOD", "HOD - final departmental approval"),
-    (8, "DEAN_PRINCIPAL", "Dean / Principal (financial support / special requirements)"),
+    (8, "DEAN_PRINCIPAL", "Dean / Principal / Warden (finance, attendance escalation, hostel)"),
     (9, "FINAL", "Final notification and audit record"),
 ]
 # execution order of human approvals (ApprovalStep.stage)
-STAGES = {"CLASS_ADVISOR": 3, "SUBJECT_FACULTY": 4, "TECH_COORD": 5, "MENTOR": 6, "HOD": 7, "DEAN": 8, "PRINCIPAL": 9}
+STAGES = {"CLASS_ADVISOR": 3, "SUBJECT_FACULTY": 4, "TECH_COORD": 5, "MENTOR": 6, "HOD": 7, "WARDEN": 8, "DEAN": 8,
+          "PRINCIPAL": 9}
 # role -> flow step number (what the user sees)
-ROLE_FLOW_STEP = {"CLASS_ADVISOR": 3, "SUBJECT_FACULTY": 4, "TECH_COORD": 5, "MENTOR": 6, "HOD": 7, "DEAN": 8, "PRINCIPAL": 8}
+ROLE_FLOW_STEP = {"CLASS_ADVISOR": 3, "SUBJECT_FACULTY": 4, "TECH_COORD": 5, "MENTOR": 6, "HOD": 7, "WARDEN": 8, "DEAN": 8,
+                  "PRINCIPAL": 8}
+SPECIAL_ORDER = ("WARDEN", "DEAN", "PRINCIPAL")
 
 
 class WorkflowConfigError(Exception):
@@ -66,16 +69,29 @@ def _role(role, dept=None):
 
 
 def special_approval_reasons(app):
-    """Why step 8 (Dean / Principal) applies. Returns {"DEAN": reason, "PRINCIPAL": reason} for the roles needed.
-    Financial support is the rule today; add other 'special requirement' rules here."""
+    """Why step 8 applies. Returns {role: reason} for WARDEN / DEAN / PRINCIPAL. Deterministic rules only:
+      * financial support above the configured amounts -> Dean and/or Principal
+      * a member in the ESCALATE attendance band (below ATTENDANCE_WARN_PERCENT) -> Dean
+      * hostellers attending an offline event -> Warden (outpass)"""
     needed = {}
+
+    def add(role, reason):
+        needed[role] = f"{needed[role]}; {reason}" if role in needed else reason
+
+    p = settings.POLICY
     if app.financial_support_requested:
-        p = settings.POLICY
         if app.amount_requested > p["DEAN_REQUIRED_ABOVE_AMOUNT"]:
-            needed["DEAN"] = "financial support"
+            add("DEAN", "financial support")
         if app.amount_requested > p["PRINCIPAL_REQUIRED_ABOVE_AMOUNT"]:
-            needed["PRINCIPAL"] = "financial support"
-    return needed
+            add("PRINCIPAL", "financial support")
+    members = list(app.members.select_related("student"))
+    low = sorted(m.student.usn for m in members if m.attendance_band == "ESCALATE")
+    if low:
+        add("DEAN", f"attendance below {p['ATTENDANCE_WARN_PERCENT']:g}%: {', '.join(low)}")
+    hostel = sorted(m.student.usn for m in members if m.student.is_hosteller)
+    if hostel and app.mode == "OFFLINE":
+        add("WARDEN", f"hostel outpass: {', '.join(hostel)}")
+    return {r: needed[r] for r in SPECIAL_ORDER if r in needed}
 
 
 def plan_chain(app):
@@ -120,7 +136,7 @@ def plan_chain(app):
     # Step 7 - HOD
     plan.append((STAGES["HOD"], "HOD", _role("HOD", dept), "", False))
 
-    # Step 8 - Dean / Principal, only when financial support or another special requirement applies
+    # Step 8 - Warden / Dean / Principal, only when a special requirement applies
     for role, reason in special_approval_reasons(app).items():
         plan.append((STAGES[role], role, _role(role), reason, True))
     return plan
@@ -129,10 +145,12 @@ def plan_chain(app):
 @transaction.atomic
 def build_chain(app):
     plan = plan_chain(app)
-    first = min(p[0] for p in plan)
+    first, now = min(p[0] for p in plan), timezone.now()
     for stage, role, fac, ctx, cond in plan:
-        ApprovalStep.objects.create(application=app, stage=stage, role=role, approver=fac, context=ctx,
-                                    is_conditional=cond, status=S.PENDING if stage == first else S.WAITING)
+        opened = stage == first
+        ApprovalStep.objects.create(application=app, stage=stage, role=role, approver=fac, context=ctx[:100],
+                                    is_conditional=cond, status=S.PENDING if opened else S.WAITING,
+                                    pending_since=now if opened else None)
     log(None, "WORKFLOW_BUILT", "EventApplication", app.id,
         {"steps": [(ROLE_FLOW_STEP[p[1]], p[1], p[2].employee_id) for p in plan]})
 
@@ -151,10 +169,11 @@ def finalize(app, outcome):
     app.status = outcome
     app.save(update_fields=["status"])
     sent = notify_parents(app, outcome)
+    staff = notify_od_staff(app) if outcome == app.Status.APPROVED else 0
     summary = [{"step": ROLE_FLOW_STEP[s.role], "role": s.role, "approver": s.approver.employee_id, "status": s.status,
                 "remarks": s.remarks} for s in app.steps.select_related("approver")]
     log(None, "APPLICATION_FINALIZED", "EventApplication", app.id,
-        {"outcome": outcome, "notifications_queued": sent, "steps": summary})
+        {"outcome": outcome, "notifications_queued": sent, "staff_notices_queued": staff, "steps": summary})
 
 
 @transaction.atomic
@@ -185,7 +204,7 @@ def act(step_id, user, decision, remarks=""):
         return step  # others in same stage still pending
     nxt = app.steps.filter(status=S.WAITING).order_by("stage").first()
     if nxt:
-        app.steps.filter(stage=nxt.stage, status=S.WAITING).update(status=S.PENDING)
+        app.steps.filter(stage=nxt.stage, status=S.WAITING).update(status=S.PENDING, pending_since=timezone.now())
     else:
         finalize(app, app.Status.APPROVED)
     return step
@@ -204,8 +223,14 @@ def build_flow(app):
             item.update(status="DONE", acted_at=app.created_at, detail=f"Lead {lead}, {len(members)} member(s)")
         elif key == "IMS_ATTENDANCE":
             ok = sum(1 for m in members if m.eligible)
+            bands = {}
+            for m in members:
+                bands[m.attendance_band] = bands.get(m.attendance_band, 0) + 1
+            band_txt = ", ".join(f"{v} {k.lower()}" for k, v in sorted(bands.items()))
+            flags = sum(len(m.attendance_flags or []) for m in members)
             item.update(status="DONE" if ok == len(members) else "FAILED", acted_at=app.created_at,
-                        detail=f"{ok}/{len(members)} members meet the attendance rule")
+                        detail=f"{ok}/{len(members)} members allowed ({band_txt})"
+                               + (f"; {flags} source mismatch(es) flagged" if flags else ""))
         elif key == "FINAL":
             if final:
                 item.update(status="DONE", acted_at=final.ts,
@@ -216,7 +241,7 @@ def build_flow(app):
                                   "remarks": s.remarks, "context": s.context, "acted_at": s.acted_at} for s in group]
             sts = {s.status for s in group}
             if not group:
-                item.update(status="NOT_REQUIRED", detail="No financial support / special requirement")
+                item.update(status="NOT_REQUIRED", detail="No financial support, attendance escalation or hostel outpass")
             elif S.REJECTED in sts:
                 item["status"] = "REJECTED"
             elif sts == {S.APPROVED}:

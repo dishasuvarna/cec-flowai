@@ -15,6 +15,8 @@ urlpatterns = [
     path("api/events/", ev.EventListCreate.as_view()),
     path("api/events/verify-usn/", ev.VerifyUSN.as_view()),
     path("api/events/<int:pk>/", ev.EventDetail.as_view()),
+    path("api/events/<int:pk>/letter/", ev.EventLetter.as_view()),
+    path("api/verify/od/<str:token>/", ev.VerifyLetter.as_view()),
     path("api/approvals/inbox/", wf.Inbox.as_view()),
     path("api/approvals/<int:pk>/act/", wf.Act.as_view()),
     path("api/policies/search/", PolicySearchView.as_view()),

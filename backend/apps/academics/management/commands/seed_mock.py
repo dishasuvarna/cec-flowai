@@ -9,7 +9,7 @@ from apps.academics.models import (ClassAdvisorMapping, ClassSection, Department
                                    Subject, TimetableEntry)
 from apps.academics import seed_data as D
 from apps.accounts.models import FacultyProfile, StudentProfile, User
-from apps.ims.models import MockAttendance
+from apps.ims.models import AttendanceSnapshot, MockAttendance
 from apps.policies.models import PolicyChunk, PolicyDocument
 
 PW = "demo1234"
@@ -52,7 +52,7 @@ class Command(BaseCommand):
             f = FacultyProfile.objects.get_or_create(
                 employee_id=eid, defaults={"user": make_user(eid, "FACULTY"), "name": name, "department": dept})[0]
             faculty[name] = f
-            RoleAssignment.objects.get_or_create(faculty=f, role=role, department=None if role in ("DEAN", "PRINCIPAL") else dept)
+            RoleAssignment.objects.get_or_create(faculty=f, role=role, department=None if role in ("DEAN", "PRINCIPAL", "WARDEN") else dept)
         eid, name = D.UNRELATED
         FacultyProfile.objects.get_or_create(employee_id=eid, defaults={"user": make_user(eid, "FACULTY"), "name": name, "department": dept})
 
@@ -98,12 +98,41 @@ class Command(BaseCommand):
             for code in section_codes[(sem, secl)]:
                 MockAttendance.objects.get_or_create(usn=usn, subject_code=code, defaults={"held": 40, "attended": int(40 * pct / 100)})
 
+        # students from the uploaded attendance PDF: IMS mock = dashboard, plus both dated snapshots
+        for usn, name, sem, secl, hostel in D.PDF_STUDENTS:
+            sp, _ = StudentProfile.objects.get_or_create(user=make_user(usn, "STUDENT"), defaults={
+                "usn": usn, "name": name, "class_section": sections[(sem, secl)], "parent_name": f"Parent of {name}",
+                "parent_phone": "9000000000", "parent_email": f"parent.{usn.lower()}@example.com", "is_hosteller": hostel})
+            mentor = D.mentor_for_usn(usn)
+            if mentor:
+                MentorMapping.objects.get_or_create(student=sp, defaults={"mentor": faculty[mentor]})
+            for code, pct in D.DASHBOARD[usn].items():
+                MockAttendance.objects.get_or_create(usn=usn, subject_code=code, defaults={"held": 100, "attended": pct})
+            for src, as_of, table in (("DASHBOARD", D.DASHBOARD_AS_OF, D.DASHBOARD), ("FORM_11C", D.FORM_11C_AS_OF, D.FORM_11C)):
+                for code, pct in table[usn].items():
+                    AttendanceSnapshot.objects.get_or_create(usn=usn, subject_code=code, source=src, as_of=as_of,
+                                                             defaults={"percent": pct})
+
         a = make_user("admin1", "ADMIN", is_staff=True, is_superuser=True)
         doc, _ = PolicyDocument.objects.get_or_create(title="MOCK External Event Policy", source_ref="HST-01 (MOCK PLACEHOLDER)")
         for sec, txt in [("§1 Attendance", "MOCK: Students must satisfy the minimum attendance requirement to attend external events."),
                          ("§2 Approval", "MOCK: External event permission flow: team application, automatic IMS attendance check, Class Advisor, Subject Faculty, Technical Coordinator, Mentor, HOD, then final notification and audit record."),
                          ("§3 Financial support", "MOCK: Requests for financial support additionally require Dean / Principal approval before the request is finalised.")]:
             PolicyChunk.objects.get_or_create(document=doc, section_ref=sec, defaults={"text": txt})
+        rules = [
+            ("CEC Hostel Rules", "12.08.2016", "Hostel Rules (website PDF)", [
+                ("Attendance and outpass 1", "Hostellers must be within the college premises by 7:30 PM and within the hostel before 9:30 PM for attendance, unless on an outpass."),
+                ("Attendance and outpass 2", "An outpass must be obtained from the Warden well in advance; sign the movement register at the hostel gate, show the pass to security at the main gate and submit it on return. Wear the college ID when going out."),
+                ("Attendance and outpass 3", "For a day's visit or outing, apply in writing to the Warden at least 2 days prior."),
+                ("Discipline", "Ragging in any form is prohibited. Offenders face suspension and legal penalty under college and government norms.")]),
+            ("CEC General Instructions", "2026", "General Instructions (website PDF)", [
+                ("Office timings", "Students may interact with office staff 12:00 PM-2:00 PM and 3:50 PM-4:30 PM. No student engagement on Saturdays."),
+                ("Devices", "Mobile phones with cameras are not permitted for students; such devices may be confiscated.")]),
+        ]
+        for title, version, src, chunks in rules:
+            rd, _ = PolicyDocument.objects.get_or_create(title=title, defaults={"version": version, "source_ref": src})
+            for sec, txt in chunks:
+                PolicyChunk.objects.get_or_create(document=rd, section_ref=sec, defaults={"text": txt})
 
         self.stdout.write(self.style.SUCCESS(
             f"Seeded {len(D.SECTIONS)} sections, {TimetableEntry.objects.count()} timetable slots, {len(faculty)} faculty. "

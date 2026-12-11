@@ -4,6 +4,7 @@ from rest_framework.views import APIView
 from apps.accounts.permissions import IsFaculty
 from .models import ApprovalStep
 from . import service
+from .sla import sla_state
 
 
 class Inbox(APIView):
@@ -13,7 +14,7 @@ class Inbox(APIView):
         from apps.events.views import app_to_dict
         steps = ApprovalStep.objects.filter(approver__user=request.user, status="PENDING").select_related("application")
         return Response([{"step_id": s.id, "role": s.role, "flow_step": service.ROLE_FLOW_STEP[s.role], "context": s.context,
-                          "application": app_to_dict(s.application)} for s in steps])
+                          "sla": sla_state(s), "application": app_to_dict(s.application)} for s in steps])
 
 
 class Act(APIView):

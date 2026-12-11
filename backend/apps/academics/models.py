@@ -49,9 +49,9 @@ class ClassAdvisorMapping(models.Model):
 
 
 class RoleAssignment(models.Model):
-    """TECH_COORD / HOD scoped to a department; DEAN / PRINCIPAL are institution-wide (department null)."""
+    """TECH_COORD / HOD scoped to a department; DEAN / PRINCIPAL / WARDEN are institution-wide (department null)."""
     ROLES = [("TECH_COORD", "Technical Coordinator"), ("HOD", "HOD"),
-             ("DEAN", "Dean"), ("PRINCIPAL", "Principal")]
+             ("DEAN", "Dean"), ("PRINCIPAL", "Principal"), ("WARDEN", "Hostel Warden")]
     faculty = models.ForeignKey("accounts.FacultyProfile", on_delete=models.CASCADE)
     role = models.CharField(max_length=15, choices=ROLES)
     department = models.ForeignKey(Department, null=True, blank=True, on_delete=models.CASCADE)

@@ -228,6 +228,7 @@ ROLE_HOLDERS = [  # (employee id, name, role)
     ("F002", "Technical Coordinator (placeholder)", "TECH_COORD"),
     ("F003", "Dean (placeholder)", "DEAN"),
     ("F004", "Principal (placeholder)", "PRINCIPAL"),
+    ("F005", "Hostel Warden (placeholder)", "WARDEN"),
 ]
 UNRELATED = ("F900", "Unrelated Faculty")
 
@@ -241,3 +242,30 @@ DEMO_STUDENTS = [
     ("4CB23CS001", "Demo Student VII-A 1", 7, "A", 90),
     ("4CB25CS001", "Demo Student III-A 1", 3, "A", 90),
 ]
+
+
+# ---- Attendance snapshots transcribed from the uploaded CEC PDF (CSE, Sem V Sec A, AY 2026-27) -------------------
+# Two sources that disagree on purpose: the IMS dashboard print dated 10/12/2026 and the Form 11C shortage report.
+# Form 11C is undated in the source, so its as_of below is an ASSUMPTION. Form 11C lists only shortages (< 85%).
+# Names are anonymised (blueprint privacy rule); USNs and percentages are as printed.
+from datetime import date as _date
+
+DASHBOARD_AS_OF = _date(2026, 12, 10)
+FORM_11C_AS_OF = _date(2026, 12, 1)   # ASSUMPTION
+# (usn, anonymised name, semester, section, is_hosteller [synthetic flag for the hostel demo])
+PDF_STUDENTS = [
+    ("4CB24CS005", "Student V-A 005", 5, "A", False),
+    ("4CB24CS033", "Student V-A 033", 5, "A", False),
+    ("4CB25CS401", "Student V-A 401 (lateral entry)", 5, "A", True),
+]
+DASHBOARD = {  # columns BCS515B, BCS501, BCS502, BCS503, BCSL504, BCS508, BRMK557, BPEK559
+    "4CB24CS005": {"BCS515B": 91, "BCS501": 90, "BCS502": 95, "BCS503": 79, "BCSL504": 75, "BCS508": 96, "BRMK557": 85, "BPEK559": 92},
+    "4CB24CS033": {"BCS515B": 81, "BCS501": 72, "BCS502": 90, "BCS503": 81, "BCSL504": 84, "BCS508": 84, "BRMK557": 71, "BPEK559": 84},
+    "4CB25CS401": {"BCS515B": 86, "BCS501": 88, "BCS502": 97, "BCS503": 79, "BCSL504": 84, "BCS508": 92, "BRMK557": 87, "BPEK559": 84},
+}
+FORM_11C = {
+    "4CB24CS005": {"BCS503": 79, "BCS586": 83, "BRMK557": 82},
+    "4CB24CS033": {"BCS503": 81, "BCSL504": 78, "BCS515B": 75, "BCS586": 83, "BCS508": 80,   # 75-85% list
+                   "BCS501": 71, "BRMK557": 65},                                               # below-75% list
+    "4CB25CS401": {"BCS503": 79, "BCSL504": 78, "BCS515B": 81, "BCS586": 83},
+}
