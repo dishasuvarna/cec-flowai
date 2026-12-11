@@ -1,19 +1,12 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, token } from "./api";
-import { useAction, useData } from "./ui";
+import { Avatar, Empty, Icon, useAction, useData } from "./ui";
 import Student, { StudentRequests } from "./Student";
 import { Approver, Attendance, AuditAndPolicies, CoordinatorRequests, Mentees, Tracking } from "./Staff";
+import AgentCenter from "./Agents";
+import Profile, { ROLE_LABELS } from "./Profile";
 import "./style.css";
-
-const ROLE_LABELS = {
-  student: "Student",
-  teacher: "Subject Teacher",
-  tg: "Teacher Guardian",
-  ca: "Class Advisor",
-  hod: "Head of Department",
-  coordinator: "Technical Coordinator",
-};
 
 function Alerts() {
   const [list, reload] = useData("/notifications");
@@ -21,13 +14,14 @@ function Alerts() {
     <>
       <div className="page-head">
         <div>
+          <div className="eyebrow">Inbox</div>
           <h1>Notifications</h1>
-          <p>Real-time updates on approvals, date changes, and certificates</p>
+          <p>Approvals, date changes, agent routing and certificates</p>
         </div>
-        <button className="plain sm" onClick={reload}>Refresh</button>
+        <button className="plain sm" onClick={reload}><Icon name="refresh" size={14} /> Refresh</button>
       </div>
       <section className="card">
-        {list.length === 0 && <p className="meta">No notifications yet.</p>}
+        {list.length === 0 && <Empty icon="bell">You are all caught up.</Empty>}
         <ul className="notif">
           {list.map((n) => (
             <li key={n.id}>
@@ -54,100 +48,88 @@ function Login({ onDone }) {
       await onDone();
     });
   };
+  const pick = (m) => { setMode(m); setLoginId(""); setAadhaar(""); };
 
   return (
     <div className="login-wrap">
-      <div className="login-card">
-        <div className="login-badge">Canara Engineering College · Dept. of CSE</div>
-        <h1>Institutional Workflow Portal</h1>
-        <p className="sub">Multi-Agent AI system for hackathon permissions, grievances, and purchase approvals.</p>
-
-        <div className="seg" role="group" aria-label="Login role">
-          <button type="button" aria-pressed={mode === "student"} onClick={() => { setMode("student"); setLoginId(""); setAadhaar(""); }}>
-            Student Login
-          </button>
-          <button type="button" aria-pressed={mode === "faculty"} onClick={() => { setMode("faculty"); setLoginId(""); setAadhaar(""); }}>
-            Faculty Login
-          </button>
+      <main className="login-card">
+        <div className="login-brand">
+          <div className="sb-logo">CEC</div>
+          <div><strong>FlowAI</strong><small>Canara Engineering College</small></div>
         </div>
-
+        <h1>Sign in</h1>
+        <p className="sub">Use your college ID and Aadhaar number.</p>
+        <div className="seg" role="group" aria-label="Login role">
+          <button type="button" aria-pressed={mode === "student"} onClick={() => pick("student")}>Student</button>
+          <button type="button" aria-pressed={mode === "faculty"} onClick={() => pick("faculty")}>Faculty</button>
+        </div>
         <form onSubmit={submit}>
           <div className="row">
             <label>
-              {mode === "student" ? "Student USN" : "Faculty VTU ID"}
-              <input
-                value={loginId}
-                onChange={(e) => setLoginId(e.target.value)}
-                placeholder={mode === "student" ? "e.g. 4CB24CS041" : "e.g. 4JKIS0016209 or HODCSE001"}
-                required
-              />
+              {mode === "student" ? "USN" : "VTU ID"}
+              <input value={loginId} onChange={(e) => setLoginId(e.target.value)} autoComplete="username"
+                placeholder={mode === "student" ? "e.g. 4CB24CS041" : "e.g. 4JKIS0016209"} required />
             </label>
             <label>
-              Dummy Aadhaar Number (12 digits)
-              <input
-                value={aadhaar}
-                onChange={(e) => setAadhaar(e.target.value)}
-                placeholder="12-digit Aadhaar (spaces optional)"
-                required
-              />
+              Aadhaar number
+              <input value={aadhaar} onChange={(e) => setAadhaar(e.target.value)} inputMode="numeric"
+                placeholder="12 digits, spaces optional" required />
             </label>
           </div>
           <div className="actions">
-            <button style={{ width: "100%" }} disabled={busy}>
-              {busy ? "Verifying Aadhaar..." : `Sign in as ${mode === "student" ? "Student" : "Faculty"}`}
+            <button style={{ width: "100%", padding: "10px 15px" }} disabled={busy}>
+              {busy ? "Verifying..." : "Continue"}
             </button>
           </div>
         </form>
         {note}
-      </div>
+        <p className="login-foot">Department of Computer Science and Engineering</p>
+      </main>
     </div>
   );
 }
 
-function initials(name = "") {
-  return name.split(" ").filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("") || "U";
+// [label, icon, element]; section headings are plain strings
+function buildTabs(me) {
+  const approver = [["Approvals", "check", <Approver me={me} />], ["My students", "users", <Mentees />]];
+  const audit = ["Audit and policies", "shield", <AuditAndPolicies />];
+  const agents = ["Agent center", "cpu", <AgentCenter me={me} />];
+  const byRole = {
+    student: [
+      "Work",
+      ["Hackathons", "flag", <Student me={me} />],
+      ["Requests", "inbox", <StudentRequests />],
+      "Automation", agents,
+    ],
+    teacher: ["Work", ...approver, "Automation", agents, audit],
+    tg: ["Work", ...approver, "Automation", agents, audit],
+    ca: ["Work", ...approver, "Automation", agents, audit],
+    hod: [
+      "Work", ...approver,
+      ["Approved teams", "flag", <Tracking role="hod" />],
+      ["Attendance upload", "upload", <Attendance />],
+      "Automation", agents, audit,
+    ],
+    coordinator: [
+      "Work",
+      ["Approved teams", "flag", <Tracking role="coordinator" />],
+      ["Requests", "inbox", <CoordinatorRequests />],
+      "Automation", agents, audit,
+    ],
+  };
+  return [...byRole[me.role], "Account", ["Notifications", "bell", <Alerts />], ["Profile", "user", <Profile />]];
 }
 
 function App() {
   const [me, setMe] = useState(null);
-  const [tab, setTab] = useState(0);
+  const [active, setActive] = useState(null);
   const load = () => api("/me").then(setMe);
   useEffect(() => { if (token.get()) load().catch(() => {}); }, []);
   if (!me) return <Login onDone={load} />;
 
-  const tabs = {
-    student: [
-      ["Hackathon Permissions", <Student me={me} />],
-      ["Grievances & Purchases", <StudentRequests />],
-    ],
-    teacher: [
-      ["Pending Approvals", <Approver me={me} />],
-      ["My TG & CA Students", <Mentees />],
-      ["Audit Logs & Policies", <AuditAndPolicies />],
-    ],
-    tg: [
-      ["Pending Approvals", <Approver me={me} />],
-      ["My TG & CA Students", <Mentees />],
-      ["Audit Logs & Policies", <AuditAndPolicies />],
-    ],
-    ca: [
-      ["Pending Approvals", <Approver me={me} />],
-      ["My TG & CA Students", <Mentees />],
-      ["Audit Logs & Policies", <AuditAndPolicies />],
-    ],
-    hod: [
-      ["Pending Approvals", <Approver me={me} />],
-      ["My TG & CA Students", <Mentees />],
-      ["Approved Teams", <Tracking role="hod" />],
-      ["Attendance Upload", <Attendance />],
-      ["Audit Logs & Policies", <AuditAndPolicies />],
-    ],
-    coordinator: [
-      ["Approved Teams", <Tracking role="coordinator" />],
-      ["Pending Requests", <CoordinatorRequests />],
-      ["Audit Logs & Policies", <AuditAndPolicies />],
-    ],
-  }[me.role].concat([["Notifications", <Alerts />]]);
+  const items = buildTabs(me);
+  const pages = items.filter((x) => Array.isArray(x));
+  const current = pages.find((p) => p[0] === active) || pages[0];
 
   return (
     <div className="shell">
@@ -155,25 +137,35 @@ function App() {
         <div className="sb-brand">
           <div className="sb-logo">CEC</div>
           <div>
-            <strong>CSE Workflow</strong>
-            <small>Hackathon Portal</small>
+            <strong>FlowAI</strong>
+            <small>Dept. of CSE</small>
           </div>
         </div>
-        <nav className="sb-nav">
-          {tabs.map(([name], i) => (
-            <button key={name} aria-current={i === tab} onClick={() => setTab(i)}>{name}</button>
-          ))}
+        <nav className="sb-nav" aria-label="Main">
+          {items.map((it) => typeof it === "string"
+            ? <div className="sb-label" key={it}>{it}</div>
+            : (
+              <button key={it[0]} aria-current={it[0] === current[0]} onClick={() => setActive(it[0])}>
+                <Icon name={it[1]} /> {it[0]}
+              </button>
+            ))}
         </nav>
         <div className="sb-user">
-          <div className="avatar">{initials(me.name)}</div>
-          <div className="sb-user-info">
-            <strong>{me.name}</strong>
-            <small>{me.usn || me.vtu_id || ROLE_LABELS[me.role] || me.role}</small>
-          </div>
-          <button className="logout-btn" onClick={() => { token.set(null); location.reload(); }}>Exit</button>
+          <button className="who" onClick={() => setActive("Profile")} title="Open profile">
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <Avatar name={me.name} />
+              <div style={{ minWidth: 0 }}>
+                <strong>{me.name}</strong>
+                <small>{me.usn || ROLE_LABELS[me.role]}</small>
+              </div>
+            </div>
+          </button>
+          <button className="icon-btn" title="Sign out" aria-label="Sign out" onClick={() => { token.set(null); location.reload(); }}>
+            <Icon name="logout" size={17} />
+          </button>
         </div>
       </aside>
-      <main className="content">{tabs[tab][1]}</main>
+      <main className="content" key={current[0]}>{current[2]}</main>
     </div>
   );
 }

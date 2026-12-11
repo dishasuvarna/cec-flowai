@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "./api";
-import { downloadFile, Form, Status, Track, useAction, useData } from "./ui";
+import { AgentTrace, downloadFile, Empty, Form, Icon, RequestTrace, Status, Track, useAction, useData } from "./ui";
 
 export default function Student({ me }) {
   const [teams, reloadTeams, error] = useData("/me/teams");
@@ -12,6 +12,7 @@ export default function Student({ me }) {
   const [organizer, setOrganizer] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
+  const [traces, setTraces] = useState({});
   const [run, note, busy] = useAction(() => Promise.all([reloadTeams(), reloadInvites()]));
 
   const onPickPdf = (file) => {
@@ -54,11 +55,12 @@ export default function Student({ me }) {
     <>
       <div className="page-head">
         <div>
-          <h1>Hackathon Requests</h1>
-          <p>Upload your hackathon PDF, invite teammates by USN, and track approvals</p>
+          <div className="eyebrow">Hackathons</div>
+          <h1>Permission requests</h1>
+          <p>Upload the brochure, invite teammates by USN and follow every approval stage.</p>
         </div>
         <button onClick={() => setShowNew((s) => !s)}>
-          {showNew ? "Close Form" : "+ Request Hackathon Permission"}
+          {showNew ? "Close form" : "New request"}
         </button>
       </div>
 
@@ -138,7 +140,7 @@ export default function Student({ me }) {
 
       {teams.length === 0 && !showNew && (
         <section className="card">
-          <p className="meta">No hackathon teams yet. Click <strong>+ Request Hackathon Permission</strong> above to start.</p>
+          <Empty icon="flag">No hackathon teams yet. Choose <strong>New request</strong> to start one.</Empty>
         </section>
       )}
 
@@ -162,7 +164,7 @@ export default function Student({ me }) {
                 )}
                 {t.letter_ready && (
                   <button className="sm" onClick={() => run(() => downloadFile(`/teams/${t.id}/letter`, `${t.name}-permission-letter.pdf`), "2-page permission letter downloaded")}>
-                    Download 2-Page Permission Letter
+                    Permission letter (PDF)
                   </button>
                 )}
               </div>
@@ -203,6 +205,8 @@ export default function Student({ me }) {
               </table>
             </div>
 
+            {traces[t.id] && <AgentTrace steps={traces[t.id]} />}
+
             {t.approvals.filter((a) => a.comment || a.status === "meet_in_person").map((a) => (
               <p key={a.id} className={a.status === "meet_in_person" ? "msg warn" : "msg"}>
                 <strong>{a.stage.toUpperCase()}:</strong> {a.status === "meet_in_person" ? "Meet in person requested. " : ""}{a.comment}
@@ -218,7 +222,10 @@ export default function Student({ me }) {
                 />
                 <div className="actions">
                   <button onClick={() => confirm("Submit for approval? Pending invites will be dropped.") &&
-                    run(() => api(`/teams/${t.id}/submit`, null, "POST"), "Submitted for approval")}>
+                    run(async () => {
+                      const v = await api(`/teams/${t.id}/submit`, null, "POST");
+                      setTraces((x) => ({ ...x, [t.id]: v.agent_trace }));
+                    }, "Submitted. The agents have checked eligibility and routed it.")}>
                     Submit for Approval
                   </button>
                 </div>
@@ -267,29 +274,31 @@ export function StudentRequests() {
   const [description, setDescription] = useState("");
   const [category, setCategory] = useState("");
   const [amount, setAmount] = useState("");
+  const [last, setLast] = useState(null);
 
   const submitRequest = (e) => {
     e.preventDefault();
     run(async () => {
-      await api("/requests", {
+      setLast(await api("/requests", {
         title,
         description,
         category: category || null,
         amount: amount ? Number(amount) : null,
-      });
+      }));
       setTitle("");
       setDescription("");
       setCategory("");
       setAmount("");
-    }, "Request classified, policy matched, and routed to reviewer");
+    }, "Submitted. Your request was classified and routed.");
   };
 
   return (
     <>
       <div className="page-head">
         <div>
-          <h1>Grievances, Purchases & Event Requests</h1>
-          <p>Multi-Agent AI automatically classifies your request, retrieves policy, and assigns the reviewer</p>
+          <div className="eyebrow">Requests</div>
+          <h1>Grievances, purchases and events</h1>
+          <p>Describe what you need. The agents classify it, apply the right policy and send it to the right reviewer.</p>
         </div>
       </div>
 
@@ -297,8 +306,8 @@ export function StudentRequests() {
       {error && <p className="msg bad">{error}</p>}
 
       <section className="card">
-        <h2>Submit Institutional Request</h2>
-        <p className="meta">Leave Category on Auto-Classify to let the Classification Agent route it automatically.</p>
+        <h2>New request</h2>
+        <p className="meta">Leave the category on automatic and the Classification Agent will decide.</p>
         <form onSubmit={submitRequest} style={{ marginTop: 12 }}>
           <div className="grid-2">
             <label>
@@ -308,7 +317,7 @@ export function StudentRequests() {
             <label>
               Category (optional)
               <select value={category} onChange={(e) => setCategory(e.target.value)}>
-                <option value="">Auto-Classify via Agent</option>
+                <option value="">Automatic (recommended)</option>
                 <option value="student_grievance">Student Grievance</option>
                 <option value="purchase_approval">Purchase / Reimbursement Approval</option>
                 <option value="event_permission">Event Permission</option>
@@ -324,28 +333,31 @@ export function StudentRequests() {
             <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Describe your grievance, purchase justification, or event details..." required />
           </label>
           <div className="actions">
-            <button disabled={busy}>{busy ? "Classifying & Routing..." : "Submit Request"}</button>
+            <button disabled={busy}>{busy ? "Agents are working..." : "Submit request"}</button>
           </div>
         </form>
+        {last && <AgentTrace steps={last.agent_trace} title={`Routed to ${last.assigned_to_name}`} />}
       </section>
 
+      {requests.length === 0 && <section className="card"><Empty icon="inbox">Requests you raise will appear here.</Empty></section>}
       {requests.map((r) => (
         <section className="card" key={r.id}>
           <div className="card-head">
             <div>
               <h2>{r.title} <Status value={r.status} /></h2>
               <p className="meta">
-                Category: <strong>{r.category.replace("_", " ")}</strong>
+                Category: <strong>{r.category.replaceAll("_", " ")}</strong>
                 {r.amount ? <> · Amount: <strong>Rs. {r.amount}</strong></> : null}
                 {" · "}Assigned to: <strong>{r.assigned_to_name}</strong> ({r.assigned_to_role?.toUpperCase()})
               </p>
             </div>
           </div>
           <p style={{ margin: "6px 0 10px" }}>{r.description}</p>
-          <p className="msg"><strong>Policy Applied:</strong> {r.policy_matched}</p>
+          <p className="msg"><strong>Policy applied:</strong> {r.policy_matched}</p>
           {r.decision_comment && (
-            <p className="msg warn"><strong>Reviewer Comment:</strong> {r.decision_comment}</p>
+            <p className="msg warn"><strong>Reviewer comment:</strong> {r.decision_comment}</p>
           )}
+          <RequestTrace id={r.id} />
         </section>
       ))}
     </>

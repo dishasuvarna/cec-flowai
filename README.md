@@ -65,6 +65,26 @@ HOD uploads an Excel via `POST /admin/attendance/upload` with columns `usn | sub
 - On final approval, the 2-page PDF letter is generated: `GET /teams/{id}/letter`.
 - Approved teams show on `GET /coordinator/teams`. Students upload certificates, coordinator completes.
 
+## Multi-agent automation (`backend/app/agents.py`)
+Eight single-purpose agents share one context and an `Orchestrator` runs them in order. Every step is written to the audit log, so the UI can replay what happened.
+
+| Agent | Job |
+|---|---|
+| Intake | Cleans the request, detects urgency and missing detail |
+| Classification | Keyword scoring picks grievance / purchase / event, with a confidence |
+| Policy | Retrieves the matching policy and applies thresholds (e.g. Rs. 10,000 limit) |
+| Eligibility | Checks attendance and hackathon limits (single requester or whole team) |
+| Routing | Picks the reviewer, honours leave forwarding, avoids self-review |
+| Notification | Alerts reviewer and requester |
+| Human Checkpoint | Records every approve / reject / meet-in-person decision |
+| Escalation | Runs every 30 min (or `POST /agents/sweep`): overdue requests go to HOD, slow approvers get a nudge |
+
+New endpoints: `GET /agents`, `POST /agents/sweep`, `GET /requests/{id}/trace`. `POST /requests` and `POST /teams/{id}/submit` now return an `agent_trace`. Students only see audit entries for their own requests and teams.
+The agents are rule-based (fast, deterministic, testable). To use an LLM, replace `ClassificationAgent.run`.
+
+## Profiles
+`GET /me/profile` works for every role. Students see mentors, attendance per subject, hackathon quota and teams. Staff see subjects taught, mentee counts, pending work and leave status. `PATCH /me/profile` updates the phone number.
+
 ## Tests
 ```bash
 cd backend
@@ -72,4 +92,4 @@ python -m pytest -q
 ```
 
 ## Not built yet
-Poster image, email/Telegram sending (in-app notifications only), APScheduler reminders.
+Poster image and email/Telegram sending (notifications are in-app only).

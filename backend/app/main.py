@@ -1,3 +1,4 @@
+import asyncio
 import io
 import re
 import shutil
@@ -12,20 +13,35 @@ from openpyxl import load_workbook
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
+from . import agents
 from . import workflow as wf
-from .config import BROCHURE_DIR, CERT_DIR
-from .db import Base, engine, get_db
+from .config import ATTENDANCE_MIN, BROCHURE_DIR, CERT_DIR, MAX_HACKATHONS_PER_SEM
+from .db import Base, SessionLocal, engine, get_db
 from .models import (Approval, Attendance, AuditLog, Certificate, Hackathon, InstitutionalRequest,
                      Notification, Subject, Team, TeamMember, User)
 from .pdf_extract import extract_hackathon_from_pdf
-from .rules import find_overlap
+from .rules import count_hackathons, find_overlap
 from .security import current_user, make_token, require, verify_password
 
 
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(engine)
+    task = asyncio.create_task(_escalation_loop())
     yield
+    task.cancel()
+
+
+async def _escalation_loop():
+    """Escalation Agent runs on its own every 30 minutes."""
+    while True:
+        await asyncio.sleep(1800)
+        try:
+            with SessionLocal() as db:
+                if agents.run_escalation_sweep(db, log_idle=False):
+                    db.commit()
+        except Exception:   # never let the background agent crash the server
+            pass
 
 
 app = FastAPI(title="Hackathon Permission Portal", lifespan=lifespan)
@@ -169,6 +185,79 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
 def me(u: User = Depends(current_user)):
     return {"id": u.id, "usn": u.usn, "vtu_id": u.vtu_id, "name": u.name, "email": u.email,
             "phone": u.phone, "role": u.role, "on_leave": u.on_leave}
+
+
+class ProfileIn(BaseModel):
+    phone: Optional[str] = None
+
+
+def _att_summary(db: Session, usn: str) -> dict:
+    rows = db.query(Attendance).filter(Attendance.usn == usn).all()
+    subjects = []
+    for r in rows:
+        s = db.get(Subject, r.subject_id)
+        subjects.append({"code": s.code if s else "?", "name": s.name if s else "", "percent": r.percent})
+    subjects.sort(key=lambda x: x["percent"])
+    pcts = [x["percent"] for x in subjects]
+    return {"subjects": subjects,
+            "lowest": min(pcts) if pcts else None,
+            "average": round(sum(pcts) / len(pcts), 1) if pcts else None,
+            "below_threshold": len([p for p in pcts if p < ATTENDANCE_MIN])}
+
+
+@app.get("/me/profile")
+def my_profile(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    """One profile payload for every role: identity + role-specific stats."""
+    def person(uid):
+        x = db.get(User, uid) if uid else None
+        return {"id": x.id, "name": x.name, "email": x.email, "phone": x.phone} if x else None
+
+    base = {"id": u.id, "name": u.name, "email": u.email, "phone": u.phone, "role": u.role,
+            "usn": u.usn, "vtu_id": u.vtu_id, "on_leave": u.on_leave,
+            "substitute": person(u.substitute_id)}
+    base["requests"] = {
+        "total": db.query(InstitutionalRequest).filter(InstitutionalRequest.requester_id == u.id).count(),
+        "pending": db.query(InstitutionalRequest).filter(InstitutionalRequest.requester_id == u.id,
+                                                        InstitutionalRequest.status == "pending").count(),
+    }
+    if u.role == "student":
+        sems = {h.semester for h in db.query(Hackathon).all()}
+        cur = max(sems) if sems else None
+        teams = (db.query(Team).join(TeamMember, TeamMember.team_id == Team.id)
+                 .filter(TeamMember.usn == u.usn, TeamMember.status == "accepted").all())
+        base["student"] = {
+            "teacher_guardian": person(u.tg_id), "class_advisor": person(u.ca_id),
+            "attendance": _att_summary(db, u.usn),
+            "hackathons_this_sem": count_hackathons(db, u.usn, cur) if cur else 0,
+            "hackathon_limit": MAX_HACKATHONS_PER_SEM,
+            "teams": [{"id": t.id, "name": t.name, "status": t.status} for t in teams],
+        }
+    else:
+        taught = db.query(Subject).filter(Subject.teacher_id == u.id).all()
+        base["staff"] = {
+            "subjects": [{"code": s.code, "name": s.name} for s in taught],
+            "tg_students": db.query(User).filter(User.role == "student", User.tg_id == u.id).count(),
+            "ca_students": db.query(User).filter(User.role == "student", User.ca_id == u.id).count(),
+            "pending_approvals": db.query(Approval).filter(Approval.assignee_id == u.id,
+                                                          Approval.status.in_(["pending", "meet_in_person"])).count(),
+            "pending_requests": db.query(InstitutionalRequest).filter(
+                InstitutionalRequest.assigned_to_id == u.id,
+                InstitutionalRequest.status.in_(["pending", "meet_in_person"])).count(),
+            "decisions_made": db.query(AuditLog).filter(AuditLog.actor_id == u.id,
+                                                       AuditLog.agent_name == "Human Checkpoint Agent").count(),
+        }
+    return base
+
+
+@app.patch("/me/profile")
+def update_profile(body: ProfileIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    if body.phone is not None:
+        phone = re.sub(r"[\s-]", "", body.phone)
+        if phone and not re.fullmatch(r"\+?\d{10,13}", phone):
+            raise HTTPException(400, "Enter a valid phone number (10 to 13 digits)")
+        u.phone = phone
+    db.commit()
+    return my_profile(u, db)
 
 
 @app.get("/me/mentees")
@@ -425,10 +514,13 @@ def submit(team_id: int, u: User = Depends(current_user), db: Session = Depends(
     for m in db.query(TeamMember).filter_by(team_id=t.id, status="invited").all():
         m.status = "declined"
     wf.submit_team(db, t)
-    log_audit(db, u, "Workflow Routing Agent", f"Submitted team '{t.name}' ({t.route} route)",
-              "team", t.id, f"Stage: {wf.current_stage(t)}; Dates: {t.start_date} to {t.end_date}")
+    log_audit(db, u, "Routing Agent", f"Submitted team '{t.name}' ({t.route or 'n/a'} route)",
+              "team", t.id, f"Dates: {t.start_date} to {t.end_date}")
+    steps = agents.trace_team_submission(db, u, t, wf.stages(t))
     db.commit()
-    return team_view(db, t)
+    view = team_view(db, t)
+    view["agent_trace"] = [agents.step_dict(x) for x in steps]
+    return view
 
 
 @app.get("/teams/{team_id}")
@@ -579,60 +671,7 @@ def complete(team_id: int, _: User = Depends(require("coordinator")), db: Sessio
 
 
 # ------------------------------------------------------------------ HST-01 Multi-Agent Workflows
-INSTITUTIONAL_POLICIES = [
-    {
-        "id": "POL-HACK-85",
-        "category": "event_permission",
-        "title": "Hackathon & Event Attendance Policy",
-        "rule": "Students with >=85% attendance in all subjects follow Fast Route (Subject Teachers -> TG -> CA -> HOD). Below 85% or >2 hackathons/semester requires TG & CA in-person clearance first. Max 2 hackathons per semester unless HOD overrides.",
-    },
-    {
-        "id": "POL-GRIEV-01",
-        "category": "student_grievance",
-        "title": "Student Grievance Redressal Policy",
-        "rule": "Academic, attendance, lab, or campus grievances are triaged to the student's Teacher Guardian (TG) / Class Advisor (CA) for initial resolution within 48 hours, with escalation to HOD if unresolved.",
-    },
-    {
-        "id": "POL-PURCH-10K",
-        "category": "purchase_approval",
-        "title": "Departmental Purchase & Reimbursement Policy",
-        "rule": "Purchases/reimbursements <= Rs. 10,000 (components, travel, registration) are reviewed by the Technical Coordinator; amounts > Rs. 10,000 require HOD financial sign-off.",
-    },
-]
-
-
-def _classify_request(title: str, description: str, amount: Optional[float], hint: Optional[str]) -> str:
-    if hint in ("event_permission", "student_grievance", "purchase_approval"):
-        return hint
-    text = f"{title} {description}".lower()
-    if amount is not None and amount > 0:
-        return "purchase_approval"
-    if re.search(r"\b(purchase|buy|reimburse|reimbursement|budget|cost|rupees?|rs|inr|invoice|hardware|component|bill)\b", text):
-        return "purchase_approval"
-    if re.search(r"\b(grievance|complaint|issue|problem|harass|unfair|marks|lab pc|wifi|hostel|delay|connectivity)\b", text):
-        return "student_grievance"
-    return "event_permission"
-
-
-def _policy_for(category: str) -> str:
-    for p in INSTITUTIONAL_POLICIES:
-        if p["category"] == category:
-            return f"[{p['id']}] {p['title']}: {p['rule']}"
-    return INSTITUTIONAL_POLICIES[0]["rule"]
-
-
-def _assign_request(db: Session, u: User, category: str, amount: Optional[float]) -> User:
-    if category == "purchase_approval":
-        if (amount or 0) > 10000:
-            return db.query(User).filter(User.role == "hod").first()
-        return db.query(User).filter(User.role == "coordinator").first() or db.query(User).filter(User.role == "hod").first()
-    if category == "student_grievance":
-        if u.tg_id:
-            return db.get(User, u.tg_id)
-        if u.ca_id:
-            return db.get(User, u.ca_id)
-        return db.query(User).filter(User.role == "hod").first()
-    return db.query(User).filter(User.role == "coordinator").first() or db.query(User).filter(User.role == "hod").first()
+INSTITUTIONAL_POLICIES = agents.POLICIES
 
 
 def _req_view(db: Session, r: InstitutionalRequest) -> dict:
@@ -665,26 +704,29 @@ def list_policies(_: User = Depends(current_user)):
 @app.post("/requests")
 def create_institutional_request(body: RequestIn, u: User = Depends(current_user),
                                  db: Session = Depends(get_db)):
-    category = _classify_request(body.title, body.description, body.amount, body.category)
-    policy = _policy_for(category)
-    assignee = _assign_request(db, u, category, body.amount)
-    r = InstitutionalRequest(
-        requester_id=u.id,
-        category=category,
-        title=body.title.strip(),
-        description=body.description.strip(),
-        amount=body.amount,
-        policy_matched=policy,
-        assigned_to_id=assignee.id,
-        status="pending",
-    )
-    db.add(r)
-    db.flush()
-    log_audit(db, u, "Classification & Policy Agent", f"Classified as {category}",
-              "request", r.id, f"Matched {policy[:70]}... Assigned to {assignee.name} ({assignee.role.upper()})")
-    wf.notify(db, assignee.id, f"New {category.replace('_', ' ')} assigned to you: {r.title}")
+    """Runs the multi-agent pipeline: Intake -> Classification -> Policy -> Eligibility -> Routing -> Notification."""
+    if not body.title.strip() or not body.description.strip():
+        raise HTTPException(400, "Title and description are required")
+    ctx = agents.orchestrator.handle_request(db, u, body.title, body.description, body.amount, body.category)
+    if ctx.request is None:
+        db.rollback()
+        raise HTTPException(503, "No reviewer is configured for this request")
     db.commit()
-    return _req_view(db, r)
+    view = _req_view(db, ctx.request)
+    view["agent_trace"] = [agents.step_dict(x) for x in ctx.steps]
+    return view
+
+
+@app.get("/requests/{req_id}/trace")
+def request_trace(req_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    r = db.get(InstitutionalRequest, req_id)
+    if not r:
+        raise HTTPException(404, "Request not found")
+    if u.role == "student" and r.requester_id != u.id:
+        raise HTTPException(403, "Not your request")
+    rows = (db.query(AuditLog).filter(AuditLog.entity_type == "request", AuditLog.entity_id == req_id)
+            .order_by(AuditLog.id).all())
+    return [_audit_view(a) for a in rows]
 
 
 @app.get("/requests")
@@ -723,16 +765,42 @@ def decide_institutional_request(req_id: int, body: RequestDecisionIn,
     return _req_view(db, r)
 
 
+def _audit_view(a: AuditLog) -> dict:
+    return {"id": a.id, "actor_name": a.actor_name, "agent_name": a.agent_name, "action": a.action,
+            "entity_type": a.entity_type, "entity_id": a.entity_id, "details": a.details,
+            "created_at": a.created_at}
+
+
 @app.get("/audit-logs")
-def list_audit_logs(_: User = Depends(current_user), db: Session = Depends(get_db)):
-    rows = db.query(AuditLog).order_by(AuditLog.id.desc()).limit(100).all()
-    return [{
-        "id": a.id,
-        "actor_name": a.actor_name,
-        "agent_name": a.agent_name,
-        "action": a.action,
-        "entity_type": a.entity_type,
-        "entity_id": a.entity_id,
-        "details": a.details,
-        "created_at": a.created_at,
-    } for a in rows]
+def list_audit_logs(agent: Optional[str] = None, u: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    q = db.query(AuditLog)
+    if u.role == "student":      # students only see the trail of their own requests and teams
+        my_reqs = [r.id for r in db.query(InstitutionalRequest.id).filter(InstitutionalRequest.requester_id == u.id)]
+        my_teams = [t.id for (t,) in db.query(TeamMember.team_id).filter(TeamMember.usn == u.usn)]
+        q = q.filter(((AuditLog.entity_type == "request") & AuditLog.entity_id.in_(my_reqs or [-1])) |
+                     ((AuditLog.entity_type == "team") & AuditLog.entity_id.in_(my_teams or [-1])))
+    if agent:
+        q = q.filter(AuditLog.agent_name == agent)
+    return [_audit_view(a) for a in q.order_by(AuditLog.id.desc()).limit(100).all()]
+
+
+# ------------------------------------------------------------------ agents
+@app.get("/agents")
+def agent_overview(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Roster of agents with how many actions each has taken and when it last acted."""
+    out = []
+    for a in agents.AGENT_ROSTER:
+        n = db.query(AuditLog).filter(AuditLog.agent_name == a["name"]).count()
+        last = (db.query(AuditLog).filter(AuditLog.agent_name == a["name"])
+                .order_by(AuditLog.id.desc()).first())
+        out.append({**a, "actions": n, "last_active": last.created_at if last else None})
+    return out
+
+
+@app.post("/agents/sweep")
+def agent_sweep(u: User = Depends(require("hod", "coordinator")), db: Session = Depends(get_db)):
+    """Manually trigger the Escalation Agent (it also runs automatically in the background)."""
+    steps = agents.run_escalation_sweep(db)
+    db.commit()
+    return [agents.step_dict(x) for x in steps]
