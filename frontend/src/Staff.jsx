@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "./api";
-import { downloadFile, Status, Track, useAction, useData } from "./ui";
+import { downloadFile, Empty, Icon, RequestTrace, Status, Track, useAction, useData } from "./ui";
 
 function Request({ item, role, run }) {
   const { team, stage } = item;
@@ -113,14 +113,15 @@ function InstitutionalRequestCard({ req, run }) {
         <div>
           <h2>{req.title} <Status value={req.status} /></h2>
           <p className="meta">
-            Type: <strong>{req.category.replace("_", " ")}</strong>
+            Type: <strong>{req.category.replaceAll("_", " ")}</strong>
             {" · "}From: <strong>{req.requester_name}</strong> ({req.requester_usn || "Staff"})
             {req.amount ? <> · Amount: <strong>Rs. {req.amount}</strong></> : null}
           </p>
         </div>
       </div>
       <p style={{ margin: "6px 0 10px" }}>{req.description}</p>
-      <p className="msg"><strong>Policy Matched:</strong> {req.policy_matched}</p>
+      <p className="msg"><strong>Policy matched:</strong> {req.policy_matched}</p>
+      <RequestTrace id={req.id} />
       {req.status === "pending" || req.status === "meet_in_person" ? (
         <>
           <label>
@@ -153,8 +154,9 @@ export function Approver({ me }) {
     <>
       <div className="page-head">
         <div>
-          <h1>Pending Approvals</h1>
-          <p>Review student hackathon requests, attendance eligibility, and leave forwarding</p>
+          <div className="eyebrow">Work</div>
+          <h1>Approvals</h1>
+          <p>Hackathon requests and institutional requests waiting for your decision.</p>
         </div>
       </div>
 
@@ -185,7 +187,7 @@ export function Approver({ me }) {
       {note}
       {error && <p className="msg bad">{error}</p>}
       {items.length === 0 && pendingInst.length === 0 && (
-        <section className="card"><p className="meta">No pending approval requests for you right now.</p></section>
+        <section className="card"><Empty icon="check">Nothing is waiting for you.</Empty></section>
       )}
       {items.map((i) => <Request key={i.approval_id} item={i} role={me.role} run={run} />)}
       {pendingInst.map((r) => <InstitutionalRequestCard key={`req-${r.id}`} req={r} run={run} />)}
@@ -200,8 +202,9 @@ export function Attendance() {
     <>
       <div className="page-head">
         <div>
-          <h1>Attendance Upload</h1>
-          <p>Upload subject-wise attendance Excel sheets for eligibility checks</p>
+          <div className="eyebrow">Work</div>
+          <h1>Attendance upload</h1>
+          <p>Upload subject-wise attendance so the Eligibility Agent can check every request.</p>
         </div>
       </div>
       <section className="card">
@@ -236,8 +239,9 @@ export function Tracking({ role }) {
     <>
       <div className="page-head">
         <div>
-          <h1>Approved Teams & Tracking</h1>
-          <p>Track HOD-approved teams, download 2-page permission letters, and collect certificates</p>
+          <div className="eyebrow">Work</div>
+          <h1>Approved teams</h1>
+          <p>Track approved teams, download permission letters and collect certificates.</p>
         </div>
       </div>
 
@@ -376,10 +380,11 @@ export function Mentees() {
     <>
       <div className="page-head">
         <div>
-          <h1>My TG & CA Students</h1>
-          <p>Students directly assigned to you as Teacher Guardian (TG) or Class Advisor (CA)</p>
+          <div className="eyebrow">Work</div>
+          <h1>My students</h1>
+          <p>Students assigned to you as Teacher Guardian (TG) or Class Advisor (CA).</p>
         </div>
-        <button className="plain sm" onClick={reload}>Refresh</button>
+        <button className="plain sm" onClick={reload}><Icon name="refresh" size={14} /> Refresh</button>
       </div>
       {error && <p className="msg bad">{error}</p>}
       <div className="stats">
@@ -407,14 +412,15 @@ export function CoordinatorRequests() {
     <>
       <div className="page-head">
         <div>
-          <h1>Institutional Requests</h1>
-          <p>Review assigned purchase approvals, event permissions, and student grievances</p>
+          <div className="eyebrow">Work</div>
+          <h1>Requests</h1>
+          <p>Purchase approvals, event permissions and student grievances assigned to you.</p>
         </div>
-        <button className="plain sm" onClick={reload}>Refresh</button>
+        <button className="plain sm" onClick={reload}><Icon name="refresh" size={14} /> Refresh</button>
       </div>
       {note}
       {error && <p className="msg bad">{error}</p>}
-      {reqs.length === 0 && <section className="card"><p className="meta">No institutional requests yet.</p></section>}
+      {reqs.length === 0 && <section className="card"><Empty icon="inbox">No requests yet.</Empty></section>}
       {reqs.map((r) => <InstitutionalRequestCard key={r.id} req={r} run={run} />)}
     </>
   );
@@ -427,14 +433,15 @@ export function AuditAndPolicies() {
     <>
       <div className="page-head">
         <div>
-          <h1>Audit Logs & Institutional Policies</h1>
-          <p>Autonomous multi-agent classification, policy retrieval, and human checkpoint trail</p>
+          <div className="eyebrow">Governance</div>
+          <h1>Audit and policies</h1>
+          <p>The rules the agents apply, and a record of everything they and you have done.</p>
         </div>
-        <button className="plain sm" onClick={reloadLogs}>Refresh</button>
+        <button className="plain sm" onClick={reloadLogs}><Icon name="refresh" size={14} /> Refresh</button>
       </div>
 
       <section className="card">
-        <h2>Active Institutional Policies</h2>
+        <h2>Active policies</h2>
         <div className="table-wrap">
           <table>
             <thead>
@@ -458,7 +465,7 @@ export function AuditAndPolicies() {
       </section>
 
       <section className="card">
-        <h2>Multi-Agent Audit Trail ({logs.length})</h2>
+        <h2>Audit trail ({logs.length})</h2>
         {logs.length === 0 ? (
           <p className="meta">No audit events recorded yet.</p>
         ) : (
@@ -477,7 +484,7 @@ export function AuditAndPolicies() {
                 {logs.map((l) => (
                   <tr key={l.id}>
                     <td style={{ whiteSpace: "nowrap" }}>{new Date(l.created_at + "Z").toLocaleString()}</td>
-                    <td><Status value="in_review" /> <small>{l.agent_name}</small></td>
+                    <td><span className="agent-chip">{l.agent_name}</span></td>
                     <td><strong>{l.actor_name}</strong></td>
                     <td>{l.action}</td>
                     <td>{l.details}</td>

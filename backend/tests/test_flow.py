@@ -287,3 +287,72 @@ def test_aadhaar_vtu_login_and_mentees_and_hst01(client):
 
     logs = client.get("/audit-logs", headers=tg_hdr).json()
     assert len(logs) >= 2
+
+
+# ---------------------------------------------------------------- multi-agent + profile
+def _stu(client):
+    return hdr(client, "4CB24CS001")
+
+
+def test_agent_pipeline_classifies_routes_and_traces(client):
+    h = _stu(client)
+    r = client.post("/requests", json={"title": "Buy Raspberry Pi kits",
+                                        "description": "Need 4 Raspberry Pi boards for the IoT project, quotation attached.",
+                                        "amount": 25000}, headers=h).json()
+    assert r["category"] == "purchase_approval"
+    assert r["assigned_to_role"] == "hod"            # > Rs.10,000 goes to HOD
+    agents_used = [s["agent"] for s in r["agent_trace"]]
+    assert agents_used == ["Intake Agent", "Classification Agent", "Policy Agent",
+                           "Eligibility Agent", "Routing Agent", "Notification Agent"]
+    trace = client.get(f"/requests/{r['id']}/trace", headers=h).json()
+    assert len(trace) == 6
+
+
+def test_manual_category_wins_and_small_purchase_goes_to_coordinator(client):
+    h = _stu(client)
+    r = client.post("/requests", json={"title": "Sensor refund", "category": "purchase_approval",
+                                        "description": "Reimbursement for sensors bought for the lab demo.",
+                                        "amount": 800}, headers=h).json()
+    assert r["assigned_to_role"] == "coordinator"
+    assert r["agent_trace"][1]["confidence"] == 1.0
+
+
+def test_escalation_agent_moves_overdue_grievance_to_hod(client):
+    from datetime import datetime, timedelta
+    from app.agents import run_escalation_sweep
+    from app.models import InstitutionalRequest
+    h = _stu(client)
+    r = client.post("/requests", json={"title": "Lab PC broken",
+                                        "description": "Lab PC 14 is not working since last week, complaint raised."},
+                    headers=h).json()
+    assert r["assigned_to_role"] != "hod"
+    with SessionLocal() as db:
+        run_escalation_sweep(db, now=datetime.utcnow() + timedelta(hours=60))
+        db.commit()
+        assert db.get(InstitutionalRequest, r["id"]).assigned_to_id != r["assigned_to_id"]
+    hod = hdr(client, "hod@canaraengineering.in")
+    sweep = client.post("/agents/sweep", headers=hod)
+    assert sweep.status_code == 200
+    assert client.post("/agents/sweep", headers=h).status_code == 403
+
+
+def test_profile_for_every_role(client):
+    s = client.get("/me/profile", headers=_stu(client)).json()
+    assert s["role"] == "student" and s["student"]["teacher_guardian"]
+    assert s["student"]["attendance"]["subjects"] and s["student"]["hackathon_limit"] == 2
+    t = client.get("/me/profile", headers=hdr(client, "verdine.noronha@canaraengineering.in")).json()
+    assert t["staff"]["ca_students"] == 65
+    h = client.get("/me/profile", headers=hdr(client, "hod@canaraengineering.in")).json()
+    assert h["role"] == "hod" and "staff" in h
+    bad = client.patch("/me/profile", json={"phone": "abc"}, headers=_stu(client))
+    assert bad.status_code == 400
+    ok = client.patch("/me/profile", json={"phone": "98765 43210"}, headers=_stu(client))
+    assert ok.status_code == 200 and ok.json()["phone"] == "9876543210"
+
+
+def test_student_audit_logs_are_scoped(client):
+    h = _stu(client)
+    client.post("/requests", json={"title": "WiFi issue", "description": "WiFi not working in the hostel block."}, headers=h)
+    other = hdr(client, "4CB23CS001")
+    assert client.get("/audit-logs", headers=other).json() == []
+    assert len(client.get("/audit-logs", headers=h).json()) >= 5
