@@ -2,11 +2,16 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get("SECRET_KEY", "dev-only-change-me")
 DEBUG = os.environ.get("DEBUG", "1") == "1"
 ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "*").split(",")
 
+
+from dotenv import load_dotenv
+
+load_dotenv(BASE_DIR / ".env")
 INSTALLED_APPS = [
     "django.contrib.admin", "django.contrib.auth", "django.contrib.contenttypes",
     "django.contrib.sessions", "django.contrib.messages", "django.contrib.staticfiles",
@@ -34,15 +39,31 @@ TEMPLATES = [{
 WSGI_APPLICATION = "config.wsgi.application"
 AUTH_USER_MODEL = "accounts.User"
 
-DATABASES = {"default": {
-    "ENGINE": "django.db.backends.postgresql",
-    "NAME": os.environ.get("POSTGRES_DB", "postgres"),
-    "USER": os.environ.get("POSTGRES_USER", "postgres"),
-    "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
-    "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
-    "PORT": os.environ.get("POSTGRES_PORT", "5432"),
-    "OPTIONS": {"sslmode": os.environ.get("POSTGRES_SSLMODE", "prefer")},
-}}
+from urllib.parse import urlparse, parse_qsl, unquote
+
+_url = os.environ.get("DATABASE_URL")
+if _url:
+    _u = urlparse(_url)
+    DATABASES = {"default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": _u.path.lstrip("/"),
+        "USER": unquote(_u.username or ""),
+        "PASSWORD": unquote(_u.password or ""),
+        "HOST": _u.hostname,
+        "PORT": _u.port or 5432,
+        "OPTIONS": dict(parse_qsl(_u.query)),   # keeps sslmode=require etc.
+    }}
+else:
+    DATABASES = {"default": {
+        "ENGINE": "django.db.backends.postgresql",
+        "NAME": os.environ.get("POSTGRES_DB", "flowai"),
+        "USER": os.environ.get("POSTGRES_USER", "flowai"),
+        "PASSWORD": os.environ.get("POSTGRES_PASSWORD", "flowai"),
+        "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
+        "PORT": os.environ.get("POSTGRES_PORT", "5432"),
+    }}
+
+
 AUTH_PASSWORD_VALIDATORS = [{"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"}]
 STATIC_URL = "static/"
 MEDIA_ROOT = BASE_DIR / "media"
