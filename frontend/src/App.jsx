@@ -18,7 +18,7 @@ function Login({ onDone }) {
       <input type="password" placeholder="Password" value={p} onChange={(e) => setP(e.target.value)} />
       {err && <div className="err">{err}</div>}
       <button>Sign in</button>
-      <p className="muted small">Demo: 1CE22CS001 / F001 / admin1 — password demo1234</p>
+      <p className="muted small">Demo: 4CB24CS001 / F001 / admin1 — password demo1234</p>
     </form>
   );
 }

@@ -13,9 +13,22 @@ python manage.py test                        # eligibility + workflow tests
 python manage.py runserver                   # :8000
 cd ../frontend && npm install && npm run dev # :5173
 ```
-Demo logins (password `demo1234`): student `1CE22CS001` (lead), team members `1CE22CS002/003`, `1CE22CS004` is attendance-ineligible (85% minimum, from the CEC-TAC request form);
-faculty `F001` Advisor, `F002/F003` Subject, `F004` Tech Coord, `F005` Mentor, `F006` HOD, `F007` Dean, `F008` Principal; admin `admin1`.
-Demo flow: student submits (tick financial support to trigger Dean+Principal) → log in as F001…F008 in order → approve.
+Demo logins (password `demo1234`, run `python manage.py seed_mock --roster` to print every faculty login):
+- Students: `4CB24CS001` (V-A, lead), `4CB24CS025` (V-A, different mentor), `4CB24CS066` (V-B → adds a second Class Advisor),
+  `4CB24CS030` is attendance-ineligible (60% < 85%, blocked at step 2), `4CB23CS001` (VII-A), `4CB25CS001` (III-A).
+- Faculty: `F001` HOD, `F002` Technical Coordinator, `F003` Dean, `F004` Principal (all **placeholders**, see below), `F101…F121` timetable faculty,
+  `F201…F222` mentors from the allotment list, `F900` unrelated faculty. Class Advisors: III-A `F101`, III-B `F108`, V-A `F114`, V-B `F106`, VII-A `F120`, VII-B `F115`. Admin `admin1`.
+- Demo flow: log in as `4CB24CS001`, submit an event on a **Monday** (e.g. 2026-12-14; subject faculty are picked from the timetable weekday),
+  tick financial support to trigger Dean + Principal, add `4CB24CS066` to see two Class Advisors. Then log in as the approvers shown in the tracker, in order.
+
+## Dataset (`backend/apps/academics/seed_data.py`)
+`seed_mock` loads the CEC documents: six Form-4A time tables (sem III/V/VII, sections A and B, AY 2026-27) → sections, class advisors, subjects,
+instructors and 212 timetable slots; and the mentor/mentee allotment list → mentor lookup by USN range (`mentor_for_usn`). Assumptions:
+- The time tables say *Information Science & Engineering*, the mentor list and USNs are *CSE*; everything is attached to one department (`DEPT`) so HOD / Tech Coordinator routing works. Change `DEPT` if needed.
+- Every instructor listed for a course is routed for that course's slots (theory and lab). Remedial, Mentoring (TG), activities, NSS/PE/Yoga/Music and "SET" (no instructor listed) create no approval.
+- HOD, Technical Coordinator, Dean and Principal are not named in the documents → placeholders. Replace via `/django-admin/` (RoleAssignment).
+- C sections (and sem I/II/IV/VI/VIII) have no time table or advisor in the dataset, so a team from them fails with "No Class Advisor mapped".
+- Only 6 demo students are seeded (names are generic); the allotment list gives USN ranges but not student names or sections, so a full roster still has to be imported.
 
 ## Approval flow (9 steps)
 | # | Step | Type |

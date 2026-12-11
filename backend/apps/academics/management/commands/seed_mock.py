@@ -1,7 +1,13 @@
+"""Seed the CEC dataset (time tables + mentor list, see apps/academics/seed_data.py) and a few demo students.
+Safe to re-run (get_or_create everywhere)."""
 from datetime import time
+
+from django.contrib.auth.hashers import make_password
 from django.core.management.base import BaseCommand
 
-from apps.academics.models import *
+from apps.academics.models import (ClassAdvisorMapping, ClassSection, Department, MentorMapping, RoleAssignment,
+                                   Subject, TimetableEntry)
+from apps.academics import seed_data as D
 from apps.accounts.models import FacultyProfile, StudentProfile, User
 from apps.ims.models import MockAttendance
 from apps.policies.models import PolicyChunk, PolicyDocument
@@ -9,44 +15,101 @@ from apps.policies.models import PolicyChunk, PolicyDocument
 PW = "demo1234"
 
 
+def _t(hhmm):
+    h, m = hhmm.split(":")
+    return time(int(h), int(m))
+
+
 class Command(BaseCommand):
-    help = "Seed MOCK data (all institutional content is placeholder)."
+    help = "Seed the CEC time-table / mentor dataset plus demo students (placeholder HOD/TC/Dean/Principal)."
+
+    def add_arguments(self, parser):
+        parser.add_argument("--roster", action="store_true", help="print every faculty login (employee id, name)")
 
     def handle(self, *a, **k):
-        d, _ = Department.objects.get_or_create(code="CSE", defaults={"name": "Computer Science"})
-        cs, _ = ClassSection.objects.get_or_create(department=d, semester=5, section="A")
-        subs = [Subject.objects.get_or_create(code=c, defaults={"name": n})[0] for c, n in [("CS501", "DBMS"), ("CS502", "OS")]]
+        pw_hash = make_password(PW)  # hash once: 100+ users would otherwise take minutes
 
-        def fac(eid, name, dept=d):
-            u, made = User.objects.get_or_create(username=eid, defaults={"role": "FACULTY"})
-            if made: u.set_password(PW); u.save()
-            return FacultyProfile.objects.get_or_create(user=u, defaults={"employee_id": eid, "name": name, "department": dept})[0]
+        def make_user(username, role, **extra):
+            u, made = User.objects.get_or_create(username=username, defaults={"role": role, **extra})
+            if made:
+                u.password = pw_hash
+                u.save(update_fields=["password"])
+            return u
 
-        adv, s1, s2, tc, mentor, hod, dean, prin, other = [fac(i, n) for i, n in [
-            ("F001", "Class Advisor"), ("F002", "Prof. DBMS"), ("F003", "Prof. OS"), ("F004", "Tech Coordinator"),
-            ("F005", "Mentor"), ("F006", "HOD CSE"), ("F007", "Dean"), ("F008", "Principal"), ("F900", "Unrelated Faculty")]]
-        for f, r, dept in [(tc, "TECH_COORD", d), (hod, "HOD", d), (dean, "DEAN", None), (prin, "PRINCIPAL", None)]:
-            RoleAssignment.objects.get_or_create(faculty=f, role=r, department=dept)
-        ClassAdvisorMapping.objects.get_or_create(class_section=cs, defaults={"advisor": adv})
-        for wd in range(6):
-            for sub, f, h in ((subs[0], s1, 9), (subs[1], s2, 10)):
-                TimetableEntry.objects.get_or_create(class_section=cs, subject=sub, faculty=f, weekday=wd,
-                                                     defaults={"start": time(h), "end": time(h + 1)})
-        data = [("1CE22CS001", "Asha Rao", 90), ("1CE22CS002", "Bharath K", 85), ("1CE22CS003", "Chitra S", 88), ("1CE22CS004", "Dev P", 60)]
-        for usn, name, pct in data:
-            u, made = User.objects.get_or_create(username=usn, defaults={"role": "STUDENT"})
-            if made: u.set_password(PW); u.save()
-            sp, _ = StudentProfile.objects.get_or_create(user=u, defaults={
+        dept, _ = Department.objects.get_or_create(code=D.DEPT["code"], defaults={"name": D.DEPT["name"]})
+        faculty, next_id = {}, {"tt": 101, "mentor": 201}
+
+        def fac(name, bucket):
+            if name not in faculty:
+                eid = f"F{next_id[bucket]}"
+                next_id[bucket] += 1
+                faculty[name] = FacultyProfile.objects.get_or_create(
+                    employee_id=eid, defaults={"user": make_user(eid, "FACULTY"), "name": name, "department": dept})[0]
+            return faculty[name]
+
+        # placeholders for roles the documents don't name
+        for eid, name, role in D.ROLE_HOLDERS:
+            f = FacultyProfile.objects.get_or_create(
+                employee_id=eid, defaults={"user": make_user(eid, "FACULTY"), "name": name, "department": dept})[0]
+            faculty[name] = f
+            RoleAssignment.objects.get_or_create(faculty=f, role=role, department=None if role in ("DEAN", "PRINCIPAL") else dept)
+        eid, name = D.UNRELATED
+        FacultyProfile.objects.get_or_create(employee_id=eid, defaults={"user": make_user(eid, "FACULTY"), "name": name, "department": dept})
+
+        # sections, advisors, subjects, timetable
+        sections, section_codes = {}, {}
+        for sec in D.SECTIONS:
+            cs, _ = ClassSection.objects.get_or_create(department=dept, semester=sec["semester"], section=sec["section"])
+            sections[(sec["semester"], sec["section"])] = cs
+            ClassAdvisorMapping.objects.get_or_create(class_section=cs, defaults={"advisor": fac(sec["advisor"], "tt")})
+            subjects = {}
+            for key, c in sec["courses"].items():
+                subjects[key] = Subject.objects.get_or_create(code=c["code"], defaults={"name": c["name"][:100]})[0]
+                for w in c["who"]:
+                    fac(w, "tt")
+            section_codes[(sec["semester"], sec["section"])] = sorted({c["code"] for c in sec["courses"].values()})
+            seen = set()
+            for day, cells in sec["grid"].items():
+                for first, last, cell in cells:
+                    for course in D.resolve_cell(sec["courses"], cell):
+                        subj = next(s for key, s in subjects.items() if sec["courses"][key] is course)
+                        for w in course["who"]:
+                            key = (day, first, last, subj.id, w)
+                            if key in seen:
+                                continue
+                            seen.add(key)
+                            TimetableEntry.objects.get_or_create(
+                                class_section=cs, subject=subj, faculty=faculty[w], weekday=day,
+                                start=_t(D.SLOTS[first][0]), end=_t(D.SLOTS[last][1]))
+
+        # mentors from the allotment list
+        for name, _ys, _r in D.MENTORS:
+            fac(name, "mentor")
+
+        # demo students
+        for usn, name, sem, secl, pct in D.DEMO_STUDENTS:
+            cs = sections[(sem, secl)]
+            sp, _ = StudentProfile.objects.get_or_create(user=make_user(usn, "STUDENT"), defaults={
                 "usn": usn, "name": name, "class_section": cs, "parent_name": f"Parent of {name}",
                 "parent_phone": "9000000000", "parent_email": f"parent.{usn.lower()}@example.com"})
-            MentorMapping.objects.get_or_create(student=sp, defaults={"mentor": mentor})
-            MockAttendance.objects.get_or_create(usn=usn, subject_code="CS501", defaults={"held": 40, "attended": int(40 * pct / 100)})
-            MockAttendance.objects.get_or_create(usn=usn, subject_code="CS502", defaults={"held": 40, "attended": int(40 * pct / 100)})
-        a, made = User.objects.get_or_create(username="admin1", defaults={"role": "ADMIN", "is_staff": True, "is_superuser": True})
-        if made: a.set_password(PW); a.save()
+            mentor = D.mentor_for_usn(usn)
+            if mentor:
+                MentorMapping.objects.get_or_create(student=sp, defaults={"mentor": faculty[mentor]})
+            for code in section_codes[(sem, secl)]:
+                MockAttendance.objects.get_or_create(usn=usn, subject_code=code, defaults={"held": 40, "attended": int(40 * pct / 100)})
+
+        a = make_user("admin1", "ADMIN", is_staff=True, is_superuser=True)
         doc, _ = PolicyDocument.objects.get_or_create(title="MOCK External Event Policy", source_ref="HST-01 (MOCK PLACEHOLDER)")
         for sec, txt in [("§1 Attendance", "MOCK: Students must satisfy the minimum attendance requirement to attend external events."),
                          ("§2 Approval", "MOCK: External event permission flow: team application, automatic IMS attendance check, Class Advisor, Subject Faculty, Technical Coordinator, Mentor, HOD, then final notification and audit record."),
-                         ("§3 Financial support", "MOCK: Requests for financial support additionally require Dean / Principal approval before the HOD-approved request is finalised.")]:
+                         ("§3 Financial support", "MOCK: Requests for financial support additionally require Dean / Principal approval before the request is finalised.")]:
             PolicyChunk.objects.get_or_create(document=doc, section_ref=sec, defaults={"text": txt})
-        self.stdout.write(self.style.SUCCESS(f"Seeded. Password for all users: {PW}. Students 1CE22CS001..4 (004 ineligible), faculty F001-F008, admin1"))
+
+        self.stdout.write(self.style.SUCCESS(
+            f"Seeded {len(D.SECTIONS)} sections, {TimetableEntry.objects.count()} timetable slots, {len(faculty)} faculty. "
+            f"Password for all users: {PW}"))
+        self.stdout.write("Class Advisors: " + ", ".join(
+            f"{m.class_section}={m.advisor.employee_id}" for m in ClassAdvisorMapping.objects.select_related("class_section", "advisor")))
+        if k.get("roster"):
+            for f in FacultyProfile.objects.order_by("employee_id"):
+                self.stdout.write(f"{f.employee_id}  {f.name}")

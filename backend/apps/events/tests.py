@@ -10,15 +10,15 @@ class SubmissionFlowTests(TestCase):
     def setUp(self):
         call_command("seed_mock")
         self.c = APIClient()
-        self.c.force_authenticate(User.objects.get(username="1CE22CS001"))
+        self.c.force_authenticate(User.objects.get(username="4CB24CS001"))
         self.body = {"team_name": "T", "event_name": "Hackathon X", "organizer": "Org", "start_date": "2026-12-14",
-                     "end_date": "2026-12-14", "member_usns": ["1CE22CS002"], "financial_support_requested": True,
+                     "end_date": "2026-12-14", "member_usns": ["4CB24CS025"], "financial_support_requested": True,
                      "amount_requested": 900}
 
     def test_step2_ims_blocks_ineligible_member(self):
-        r = self.c.post("/api/events/", {**self.body, "member_usns": ["1CE22CS004"]}, format="json")
+        r = self.c.post("/api/events/", {**self.body, "member_usns": ["4CB24CS030"]}, format="json")
         self.assertEqual(r.status_code, 422)
-        self.assertIn("1CE22CS004", r.json()["ineligible"])
+        self.assertIn("4CB24CS030", r.json()["ineligible"])
 
     def test_submission_returns_nine_step_flow_and_audits_ims(self):
         r = self.c.post("/api/events/", self.body, format="json")

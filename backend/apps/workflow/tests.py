@@ -3,8 +3,7 @@ from datetime import date
 from django.core.management import call_command
 from django.test import TestCase
 
-from apps.academics.models import ClassAdvisorMapping, ClassSection, MentorMapping
-from apps.accounts.models import FacultyProfile, StudentProfile, User
+from apps.accounts.models import FacultyProfile, StudentProfile
 from apps.audit.models import AuditLog
 from apps.audit.service import verify_chain
 from apps.events.models import EventApplication, TeamMember
@@ -12,8 +11,9 @@ from apps.notifications.models import Notification
 from . import service
 
 
-def make_app(lead_usn="1CE22CS001", extra=(), financial=True, amount=5000):
+def make_app(lead_usn="4CB24CS001", extra=(), financial=True, amount=5000):
     lead = StudentProfile.objects.get(usn=lead_usn)
+    extra = [StudentProfile.objects.get(usn=u) if isinstance(u, str) else u for u in extra]
     app = EventApplication.objects.create(applicant=lead, team_name="T", event_name="E", organizer="O",
                                           start_date=date(2026, 12, 14), end_date=date(2026, 12, 14),
                                           financial_support_requested=financial, amount_requested=amount)
@@ -58,7 +58,7 @@ class WorkflowTests(TestCase):
         self.assertEqual(flow[8]["status"], "WAITING")
 
     def test_dean_principal_not_required_without_financial_support(self):
-        app = make_app(lead_usn="1CE22CS002", financial=False, amount=0)
+        app = make_app(lead_usn="4CB24CS025", financial=False, amount=0)
         self.assertNotIn("DEAN", [s.role for s in app.steps.all()])
         self.assertEqual(service.build_flow(app)[7]["status"], "NOT_REQUIRED")
 
@@ -99,27 +99,35 @@ class WorkflowTests(TestCase):
         self.assertEqual(flow[8]["status"], "DONE")
 
 
-class MultiSectionTests(TestCase):
-    """Class Advisor verification must cover every participating student's class."""
+def names(app, role):
+    return {st.approver.name for st in app.steps.filter(role=role)}
+
+
+class DatasetRoutingTests(TestCase):
+    """Routing driven by the real time tables / mentor list (event on Monday 2026-12-14)."""
 
     def setUp(self):
         call_command("seed_mock")
-        cs5a = ClassSection.objects.get(semester=5, section="A")
-        self.cs5c = ClassSection.objects.create(department=cs5a.department, semester=5, section="C")
-        self.adv2 = FacultyProfile.objects.create(
-            user=User.objects.create(username="F010", role="FACULTY"), employee_id="F010",
-            name="Advisor 5C", department=cs5a.department)
-        ClassAdvisorMapping.objects.create(class_section=self.cs5c, advisor=self.adv2)
-        u = User.objects.create(username="1CE22CS011", role="STUDENT")
-        self.other = StudentProfile.objects.create(user=u, usn="1CE22CS011", name="Eshan", class_section=self.cs5c)
-        MentorMapping.objects.create(student=self.other, mentor=FacultyProfile.objects.get(employee_id="F005"))
 
-    def test_one_ca_step_per_advisor(self):
-        app = make_app(extra=[self.other], financial=False, amount=0)
+    def test_subject_faculty_come_from_the_timetable_for_that_weekday(self):
+        app = make_app(financial=False, amount=0)  # V-A, Monday
+        self.assertEqual(names(app, "SUBJECT_FACULTY"), {
+            "Mr. Sandeep Kini M", "Mr. Pradeep M", "Ms. Geethalaxmi", "Mr. Gagan Bangera",   # AI, SE&PM, TOC, ES
+            "Mr. Stanley Pradeep D Souza", "Ms. Namitha Arun", "Ms. Deepthi Preethika D'Souza"})  # DV Lab / Mini Project
+
+    def test_mentors_follow_the_allotment_list(self):
+        app = make_app(extra=["4CB24CS025"], financial=False, amount=0)  # two different mentors
+        self.assertEqual(names(app, "MENTOR"), {"Dr. Rakshith M D", "Dr. Gurudeva S Hiremath"})
+        service.act(app.steps.first().id, app.steps.first().approver.user, "APPROVE")
+
+    def test_one_ca_step_per_advisor_across_sections(self):
+        app = make_app(extra=["4CB24CS066"], financial=False, amount=0)  # V-A lead + V-B member
         cas = list(app.steps.filter(role="CLASS_ADVISOR"))
-        self.assertEqual({s.approver.employee_id for s in cas}, {"F001", "F010"})
+        self.assertEqual({s.approver.name for s in cas}, {"Ms. Aishwarya K", "Ms. Yashaswini K L"})
         self.assertTrue(all(s.status == "PENDING" for s in cas))   # both open in parallel
-        self.assertIn("1CE22CS011", next(s for s in cas if s.approver_id == self.adv2.id).context)
+        self.assertIn("4CB24CS066", next(s for s in cas if s.approver.name == "Ms. Yashaswini K L").context)
+        # V-B Monday faculty are routed too
+        self.assertIn("Ms. Shilpa B", names(app, "SUBJECT_FACULTY"))
         # next stage opens only after BOTH advisors approve
         service.act(cas[0].id, cas[0].approver.user, "APPROVE")
         self.assertFalse(app.steps.filter(role="SUBJECT_FACULTY", status="PENDING").exists())
@@ -127,3 +135,12 @@ class MultiSectionTests(TestCase):
         self.assertTrue(app.steps.filter(role="SUBJECT_FACULTY", status="PENDING").exists())
         approve_all(app)
         self.assertEqual(app.status, "APPROVED")
+
+    def test_section_without_advisor_is_a_config_error(self):
+        from apps.academics.models import ClassSection
+        cs = ClassSection.objects.create(department=StudentProfile.objects.get(usn="4CB24CS001").class_section.department,
+                                         semester=5, section="C")
+        lead = StudentProfile.objects.get(usn="4CB24CS001")
+        lead.class_section = cs; lead.save()
+        with self.assertRaises(service.WorkflowConfigError):
+            make_app()
