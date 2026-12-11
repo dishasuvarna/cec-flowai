@@ -31,7 +31,9 @@ def app_to_dict(a, with_steps=True):
                      "attendance": m.attendance_snapshot} for m in a.members.select_related("student")],
     }
     if with_steps:
-        d["steps"] = [{"id": s.id, "stage": s.stage, "role": s.role, "approver": s.approver.name,
+        d["flow"] = wf.build_flow(a)  # the 9-step timeline
+        d["steps"] = [{"id": s.id, "stage": s.stage, "flow_step": wf.ROLE_FLOW_STEP[s.role], "role": s.role,
+                       "approver": s.approver.name,
                        "status": s.status, "remarks": s.remarks, "context": s.context,
                        "conditional": s.is_conditional, "acted_at": s.acted_at}
                       for s in a.steps.select_related("approver")]
@@ -83,6 +85,7 @@ class EventListCreate(APIView):
             return Response({"error": "A member is already in another application for these dates",
                              "usns": sorted({c.student.usn for c in clash})}, status=400)
 
+        # step 2: automatic IMS attendance verification (blocks submission if any member is ineligible)
         ims, checks = get_provider(), {}
         for usn, s in students.items():
             checks[usn] = evaluate(ims.get_attendance(usn))
@@ -106,7 +109,8 @@ class EventListCreate(APIView):
             except wf.WorkflowConfigError as e:
                 transaction.set_rollback(True)
                 return Response({"error": str(e)}, status=409)
-            log(request.user, "APPLICATION_SUBMITTED", "EventApplication", app.id, {"usns": sorted(usns)})
+            log(request.user, "APPLICATION_SUBMITTED", "EventApplication", app.id, {"usns": sorted(usns)})  # step 1
+            wf.record_ims_verification(app)  # step 2
         try:  # advisory only; never blocks or decides
             app.ai_advisory = run_pipeline(app)
             app.save(update_fields=["ai_advisory"])

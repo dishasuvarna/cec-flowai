@@ -3,11 +3,19 @@ export default function Tracker({ app }) {
     <div className="card">
       <div className="row"><b>{app.event_name}</b><span className={`badge ${app.status}`}>{app.status}</span></div>
       <p className="muted small">{app.team_name} · {app.start_date} → {app.end_date}</p>
-      <ol className="steps">
-        {(app.steps || []).map((s) => (
-          <li key={s.id} className={s.status}>
-            <b>{s.role.replace("_", " ")}</b> {s.context && <i>({s.context})</i>} — {s.approver}
-            <span className="badge">{s.status}</span>{s.remarks && <div className="small">“{s.remarks}”</div>}
+      <ol className="steps flow">
+        {(app.flow || []).map((f) => (
+          <li key={f.step} className={f.status}>
+            <b>{f.step}. {f.label}</b><span className="badge">{f.status.replace("_", " ")}</span>
+            {f.detail && <div className="small muted">{f.detail}</div>}
+            {f.approvals.length > 0 && (
+              <ul className="small">
+                {f.approvals.map((s) => (
+                  <li key={s.id} className={s.status}>
+                    {s.role.replace("_", " ")} {s.context && <i>({s.context})</i>} — {s.approver}
+                    <span className="badge">{s.status}</span>{s.remarks && <div>“{s.remarks}”</div>}
+                  </li>))}
+              </ul>)}
           </li>))}
       </ol>
       {app.ai_advisory?.summary && (

@@ -32,7 +32,7 @@ class Command(BaseCommand):
             for sub, f, h in ((subs[0], s1, 9), (subs[1], s2, 10)):
                 TimetableEntry.objects.get_or_create(class_section=cs, subject=sub, faculty=f, weekday=wd,
                                                      defaults={"start": time(h), "end": time(h + 1)})
-        data = [("1CE22CS001", "Asha Rao", 90), ("1CE22CS002", "Bharath K", 85), ("1CE22CS003", "Chitra S", 80), ("1CE22CS004", "Dev P", 60)]
+        data = [("1CE22CS001", "Asha Rao", 90), ("1CE22CS002", "Bharath K", 85), ("1CE22CS003", "Chitra S", 88), ("1CE22CS004", "Dev P", 60)]
         for usn, name, pct in data:
             u, made = User.objects.get_or_create(username=usn, defaults={"role": "STUDENT"})
             if made: u.set_password(PW); u.save()
@@ -46,7 +46,7 @@ class Command(BaseCommand):
         if made: a.set_password(PW); a.save()
         doc, _ = PolicyDocument.objects.get_or_create(title="MOCK External Event Policy", source_ref="HST-01 (MOCK PLACEHOLDER)")
         for sec, txt in [("§1 Attendance", "MOCK: Students must satisfy the minimum attendance requirement to attend external events."),
-                         ("§2 Approval", "MOCK: External event permission requires approval from Class Advisor, Subject Faculty, Technical Coordinator, Mentor and HOD."),
-                         ("§3 Financial support", "MOCK: Requests for financial support additionally require Dean and Principal approval.")]:
+                         ("§2 Approval", "MOCK: External event permission flow: team application, automatic IMS attendance check, Class Advisor, Subject Faculty, Technical Coordinator, Mentor, HOD, then final notification and audit record."),
+                         ("§3 Financial support", "MOCK: Requests for financial support additionally require Dean / Principal approval before the HOD-approved request is finalised.")]:
             PolicyChunk.objects.get_or_create(document=doc, section_ref=sec, defaults={"text": txt})
         self.stdout.write(self.style.SUCCESS(f"Seeded. Password for all users: {PW}. Students 1CE22CS001..4 (004 ineligible), faculty F001-F008, admin1"))

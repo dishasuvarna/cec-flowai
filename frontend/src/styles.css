@@ -15,3 +15,6 @@ button.danger{background:#c0392b}button.link{background:none;color:var(--pri);pa
 .steps{padding-left:18px;margin:4px 0}.steps li.WAITING,.steps li.SKIPPED{opacity:.5}.steps li.PENDING{font-weight:600}
 table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:4px 6px;border-bottom:1px solid var(--bd)}
 .stat{min-width:110px;align-items:center}.stat b{font-size:24px}
+.flow>li{margin-bottom:6px}.flow>li.WAITING,.flow>li.NOT_REQUIRED{opacity:.55}.flow>li.PENDING{font-weight:600}
+.flow>li.DONE>.badge,.flow>li.APPROVED>.badge{color:#1e8449}.flow>li.REJECTED>.badge,.flow>li.FAILED>.badge{color:#c0392b}
+.flow ul{margin:2px 0 0;padding-left:18px;font-weight:400}

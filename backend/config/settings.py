@@ -62,8 +62,8 @@ CORS_ALLOWED_ORIGINS = os.environ.get("CORS_ORIGINS", "http://localhost:5173").s
 
 # ---- Policy parameters: PLACEHOLDERS. Confirm against HST-01 before real use. ----
 POLICY = {
-    "MIN_ATTENDANCE_PERCENT": 75.0,       # TODO(HST-01): overall minimum
-    "MIN_SUBJECT_ATTENDANCE_PERCENT": 75.0,  # TODO(HST-01): per-subject minimum
+    "MIN_ATTENDANCE_PERCENT": 85.0,       # CEC-TAC request form: "minimum attendance requirement of 85%"
+    "MIN_SUBJECT_ATTENDANCE_PERCENT": 85.0,  # TODO: confirm whether 85% also applies per subject
     "DEAN_REQUIRED_ABOVE_AMOUNT": 0,      # financial support > this => Dean step
     "PRINCIPAL_REQUIRED_ABOVE_AMOUNT": 0, # financial support > this => Principal step
     "MAX_TEAM_SIZE": 6,

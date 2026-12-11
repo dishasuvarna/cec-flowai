@@ -1,32 +1,129 @@
-from django.test import TestCase
-from django.core.management import call_command
 from datetime import date
-from apps.accounts.models import FacultyProfile, StudentProfile
+
+from django.core.management import call_command
+from django.test import TestCase
+
+from apps.academics.models import ClassAdvisorMapping, ClassSection, MentorMapping
+from apps.accounts.models import FacultyProfile, StudentProfile, User
+from apps.audit.models import AuditLog
+from apps.audit.service import verify_chain
 from apps.events.models import EventApplication, TeamMember
+from apps.notifications.models import Notification
 from . import service
+
+
+def make_app(lead_usn="1CE22CS001", extra=(), financial=True, amount=5000):
+    lead = StudentProfile.objects.get(usn=lead_usn)
+    app = EventApplication.objects.create(applicant=lead, team_name="T", event_name="E", organizer="O",
+                                          start_date=date(2026, 12, 14), end_date=date(2026, 12, 14),
+                                          financial_support_requested=financial, amount_requested=amount)
+    TeamMember.objects.create(application=app, student=lead, is_lead=True, eligible=True)
+    for s in extra:
+        TeamMember.objects.create(application=app, student=s, eligible=True)
+    service.build_chain(app)
+    return app
+
+
+def approve_all(app):
+    while True:
+        pending = app.steps.filter(status="PENDING")
+        if not pending:
+            break
+        for s in pending:
+            service.act(s.id, s.approver.user, "APPROVE")
+    app.refresh_from_db()
 
 
 class WorkflowTests(TestCase):
     def setUp(self):
         call_command("seed_mock")
-        lead = StudentProfile.objects.get(usn="1CE22CS001")
-        self.app = EventApplication.objects.create(applicant=lead, team_name="T", event_name="E", organizer="O",
-                                                   start_date=date(2026, 12, 14), end_date=date(2026, 12, 14),
-                                                   financial_support_requested=True, amount_requested=5000)
-        TeamMember.objects.create(application=self.app, student=lead, is_lead=True, eligible=True)
-        service.build_chain(self.app)
+        self.app = make_app()
 
     def test_order_and_conditional_steps(self):
         roles = [s.role for s in self.app.steps.all()]
-        self.assertEqual(roles[0], "CLASS_ADVISOR"); self.assertEqual(roles[-2:], ["DEAN", "PRINCIPAL"])
+        self.assertEqual(roles[0], "CLASS_ADVISOR")
+        self.assertEqual(roles[-2:], ["DEAN", "PRINCIPAL"])
+        self.assertEqual([s.role for s in self.app.steps.all() if s.role in ("HOD", "TECH_COORD", "MENTOR")],
+                         ["TECH_COORD", "MENTOR", "HOD"])
+
+    def test_nine_step_flow(self):
+        flow = service.build_flow(self.app)
+        self.assertEqual([f["step"] for f in flow], list(range(1, 10)))
+        self.assertEqual([f["key"] for f in flow], ["SUBMISSION", "IMS_ATTENDANCE", "CLASS_ADVISOR", "SUBJECT_FACULTY",
+                                                    "TECH_COORD", "MENTOR", "HOD", "DEAN_PRINCIPAL", "FINAL"])
+        self.assertEqual(flow[0]["status"], "DONE")
+        self.assertEqual(flow[2]["status"], "PENDING")      # first human step is open
+        self.assertEqual(flow[3]["status"], "WAITING")
+        self.assertEqual(len(flow[7]["approvals"]), 2)      # Dean + Principal share flow step 8
+        self.assertEqual(flow[8]["status"], "WAITING")
+
+    def test_dean_principal_not_required_without_financial_support(self):
+        app = make_app(lead_usn="1CE22CS002", financial=False, amount=0)
+        self.assertNotIn("DEAN", [s.role for s in app.steps.all()])
+        self.assertEqual(service.build_flow(app)[7]["status"], "NOT_REQUIRED")
 
     def test_only_assigned_approver_and_full_run(self):
         wrong = FacultyProfile.objects.get(employee_id="F900").user
         first = self.app.steps.first()
         with self.assertRaises(service.ApprovalError):
             service.act(first.id, wrong, "APPROVE")
-        while True:
-            pending = self.app.steps.filter(status="PENDING")
-            if not pending: break
-            for s in pending: service.act(s.id, s.approver.user, "APPROVE")
-        self.app.refresh_from_db(); self.assertEqual(self.app.status, "APPROVED")
+        approve_all(self.app)
+        self.assertEqual(self.app.status, "APPROVED")
+
+    def test_step_cannot_be_skipped(self):
+        hod = self.app.steps.get(role="HOD")
+        with self.assertRaises(service.ApprovalError):  # not PENDING yet
+            service.act(hod.id, hod.approver.user, "APPROVE")
+
+    def test_final_notification_and_audit_record(self):
+        approve_all(self.app)
+        flow = service.build_flow(self.app)
+        self.assertEqual(flow[8]["status"], "DONE")
+        rec = AuditLog.objects.get(action="APPLICATION_FINALIZED", entity_id=str(self.app.id))
+        self.assertEqual(rec.data["outcome"], "APPROVED")
+        self.assertGreater(rec.data["notifications_queued"], 0)
+        self.assertTrue(Notification.objects.filter(template="APPROVED").exists())
+        self.assertTrue(verify_chain()[0])
+
+    def test_reject_finalizes_and_skips_rest(self):
+        first = self.app.steps.first()
+        with self.assertRaises(service.ApprovalError):
+            service.act(first.id, first.approver.user, "REJECT", "")  # remarks mandatory
+        service.act(first.id, first.approver.user, "REJECT", "Not eligible")
+        self.app.refresh_from_db()
+        self.assertEqual(self.app.status, "REJECTED")
+        self.assertEqual(self.app.steps.filter(status="SKIPPED").count(), self.app.steps.count() - 1)
+        self.assertTrue(AuditLog.objects.filter(action="APPLICATION_FINALIZED", data__outcome="REJECTED").exists())
+        flow = service.build_flow(self.app)
+        self.assertEqual(flow[2]["status"], "REJECTED")
+        self.assertEqual(flow[8]["status"], "DONE")
+
+
+class MultiSectionTests(TestCase):
+    """Class Advisor verification must cover every participating student's class."""
+
+    def setUp(self):
+        call_command("seed_mock")
+        cs5a = ClassSection.objects.get(semester=5, section="A")
+        self.cs5c = ClassSection.objects.create(department=cs5a.department, semester=5, section="C")
+        self.adv2 = FacultyProfile.objects.create(
+            user=User.objects.create(username="F010", role="FACULTY"), employee_id="F010",
+            name="Advisor 5C", department=cs5a.department)
+        ClassAdvisorMapping.objects.create(class_section=self.cs5c, advisor=self.adv2)
+        u = User.objects.create(username="1CE22CS011", role="STUDENT")
+        self.other = StudentProfile.objects.create(user=u, usn="1CE22CS011", name="Eshan", class_section=self.cs5c)
+        MentorMapping.objects.create(student=self.other, mentor=FacultyProfile.objects.get(employee_id="F005"))
+
+    def test_one_ca_step_per_advisor(self):
+        app = make_app(extra=[self.other], financial=False, amount=0)
+        cas = list(app.steps.filter(role="CLASS_ADVISOR"))
+        self.assertEqual({s.approver.employee_id for s in cas}, {"F001", "F010"})
+        self.assertTrue(all(s.status == "PENDING" for s in cas))   # both open in parallel
+        self.assertIn("1CE22CS011", next(s for s in cas if s.approver_id == self.adv2.id).context)
+        # next stage opens only after BOTH advisors approve
+        service.act(cas[0].id, cas[0].approver.user, "APPROVE")
+        self.assertFalse(app.steps.filter(role="SUBJECT_FACULTY", status="PENDING").exists())
+        service.act(cas[1].id, cas[1].approver.user, "APPROVE")
+        self.assertTrue(app.steps.filter(role="SUBJECT_FACULTY", status="PENDING").exists())
+        approve_all(app)
+        self.assertEqual(app.status, "APPROVED")

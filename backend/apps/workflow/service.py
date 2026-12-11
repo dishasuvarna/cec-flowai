@@ -1,4 +1,12 @@
-"""Deterministic routing + state machine. The ONLY code allowed to change approval state."""
+"""Deterministic routing + state machine. The ONLY code allowed to change approval state.
+
+The institutional flow has 9 steps (see FLOW). Steps 1, 2 and 9 are system steps (no human approver);
+steps 3-8 are human approvals stored as ApprovalStep rows.
+
+ApprovalStep.stage is the *execution order* of human approvals (3..9). Dean (8) and Principal (9) both
+belong to flow step 8 ("Dean / Principal") and run one after the other; use ROLE_FLOW_STEP to map a
+role to its flow step for display.
+"""
 from collections import defaultdict
 from datetime import timedelta
 
@@ -7,12 +15,29 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.academics.models import ClassAdvisorMapping, MentorMapping, RoleAssignment, TimetableEntry
+from apps.audit.models import AuditLog
 from apps.audit.service import log
 from apps.notifications.service import notify_parents
 from .models import ApprovalStep
 
 S = ApprovalStep.Status
-STAGES = {"CLASS_ADVISOR": 1, "SUBJECT_FACULTY": 2, "TECH_COORD": 3, "MENTOR": 4, "HOD": 5, "DEAN": 6, "PRINCIPAL": 7}
+
+# (step no, key, label) - the official 9-step flow
+FLOW = [
+    (1, "SUBMISSION", "Team application submitted"),
+    (2, "IMS_ATTENDANCE", "Automatic attendance verification (IMS)"),
+    (3, "CLASS_ADVISOR", "Academic / Class Advisor verification"),
+    (4, "SUBJECT_FACULTY", "Subject-wise faculty verification"),
+    (5, "TECH_COORD", "Technical Coordinator"),
+    (6, "MENTOR", "Mentor"),
+    (7, "HOD", "HOD - final departmental approval"),
+    (8, "DEAN_PRINCIPAL", "Dean / Principal (financial support / special requirements)"),
+    (9, "FINAL", "Final notification and audit record"),
+]
+# execution order of human approvals (ApprovalStep.stage)
+STAGES = {"CLASS_ADVISOR": 3, "SUBJECT_FACULTY": 4, "TECH_COORD": 5, "MENTOR": 6, "HOD": 7, "DEAN": 8, "PRINCIPAL": 9}
+# role -> flow step number (what the user sees)
+ROLE_FLOW_STEP = {"CLASS_ADVISOR": 3, "SUBJECT_FACULTY": 4, "TECH_COORD": 5, "MENTOR": 6, "HOD": 7, "DEAN": 8, "PRINCIPAL": 8}
 
 
 class WorkflowConfigError(Exception):
@@ -40,6 +65,19 @@ def _role(role, dept=None):
     return ra.faculty
 
 
+def special_approval_reasons(app):
+    """Why step 8 (Dean / Principal) applies. Returns {"DEAN": reason, "PRINCIPAL": reason} for the roles needed.
+    Financial support is the rule today; add other 'special requirement' rules here."""
+    needed = {}
+    if app.financial_support_requested:
+        p = settings.POLICY
+        if app.amount_requested > p["DEAN_REQUIRED_ABOVE_AMOUNT"]:
+            needed["DEAN"] = "financial support"
+        if app.amount_requested > p["PRINCIPAL_REQUIRED_ABOVE_AMOUNT"]:
+            needed["PRINCIPAL"] = "financial support"
+    return needed
+
+
 def plan_chain(app):
     """Return [(stage, role, faculty, context, conditional)] in order. Pure routing, no AI."""
     members = list(app.members.select_related("student__class_section__department"))
@@ -48,36 +86,43 @@ def plan_chain(app):
     dept = lead.class_section.department
     plan = []
 
-    adv = ClassAdvisorMapping.objects.filter(class_section=lead.class_section).select_related("advisor").first()
-    if not adv:
-        raise WorkflowConfigError(f"No Class Advisor mapped for {lead.class_section}")
-    plan.append((1, "CLASS_ADVISOR", adv.advisor, str(lead.class_section), False))
+    # Step 3 - Class Advisor of EVERY participating student's class (one approval per advisor)
+    by_adv = defaultdict(list)  # advisor -> ["5A: USN1, USN2"]
+    for sec in sorted(sections, key=lambda s: s.id):
+        mapping = ClassAdvisorMapping.objects.filter(class_section=sec).select_related("advisor").first()
+        if not mapping:
+            raise WorkflowConfigError(f"No Class Advisor mapped for {sec}")
+        usns = sorted(m.student.usn for m in members if m.student.class_section_id == sec.id)
+        by_adv[mapping.advisor].append(f"{sec}: {', '.join(usns)}")
+    for adv, ctx in sorted(by_adv.items(), key=lambda x: x[0].id):
+        plan.append((STAGES["CLASS_ADVISOR"], "CLASS_ADVISOR", adv, "; ".join(ctx), False))
 
-    subj = defaultdict(set)  # faculty -> subject codes (timetable slots on event weekdays)
+    # Step 4 - subject faculty, from the timetable slots on the event weekdays
+    subj = defaultdict(set)
     for t in TimetableEntry.objects.filter(class_section__in=sections, weekday__in=_weekdays(app.start_date, app.end_date)
                                            ).select_related("faculty", "subject"):
         subj[t.faculty].add(t.subject.code)
     if not subj:
         raise WorkflowConfigError("No timetable entries found for the event dates")
     for f, codes in sorted(subj.items(), key=lambda x: x[0].id):
-        plan.append((2, "SUBJECT_FACULTY", f, ",".join(sorted(codes)), False))
+        plan.append((STAGES["SUBJECT_FACULTY"], "SUBJECT_FACULTY", f, ",".join(sorted(codes)), False))
 
-    plan.append((3, "TECH_COORD", _role("TECH_COORD", dept), "", False))
+    # Step 5 - Technical Coordinator (lead's department)
+    plan.append((STAGES["TECH_COORD"], "TECH_COORD", _role("TECH_COORD", dept), "", False))
 
+    # Step 6 - Mentor(s) of the team members
     mentors = {mm.mentor for mm in MentorMapping.objects.filter(student__in=[m.student for m in members]).select_related("mentor")}
     if not mentors:
         raise WorkflowConfigError("No Mentor mapped for team members")
     for mt in sorted(mentors, key=lambda x: x.id):
-        plan.append((4, "MENTOR", mt, "", False))
+        plan.append((STAGES["MENTOR"], "MENTOR", mt, "", False))
 
-    plan.append((5, "HOD", _role("HOD", dept), "", False))
+    # Step 7 - HOD
+    plan.append((STAGES["HOD"], "HOD", _role("HOD", dept), "", False))
 
-    if app.financial_support_requested:
-        p = settings.POLICY
-        if app.amount_requested > p["DEAN_REQUIRED_ABOVE_AMOUNT"]:
-            plan.append((6, "DEAN", _role("DEAN"), "financial support", True))
-        if app.amount_requested > p["PRINCIPAL_REQUIRED_ABOVE_AMOUNT"]:
-            plan.append((7, "PRINCIPAL", _role("PRINCIPAL"), "financial support", True))
+    # Step 8 - Dean / Principal, only when financial support or another special requirement applies
+    for role, reason in special_approval_reasons(app).items():
+        plan.append((STAGES[role], role, _role(role), reason, True))
     return plan
 
 
@@ -88,7 +133,28 @@ def build_chain(app):
     for stage, role, fac, ctx, cond in plan:
         ApprovalStep.objects.create(application=app, stage=stage, role=role, approver=fac, context=ctx,
                                     is_conditional=cond, status=S.PENDING if stage == first else S.WAITING)
-    log(None, "WORKFLOW_BUILT", "EventApplication", app.id, {"steps": [(p[0], p[1], p[2].employee_id) for p in plan]})
+    log(None, "WORKFLOW_BUILT", "EventApplication", app.id,
+        {"steps": [(ROLE_FLOW_STEP[p[1]], p[1], p[2].employee_id) for p in plan]})
+
+
+def record_ims_verification(app):
+    """Flow step 2: audit the automatic IMS attendance check that gated submission."""
+    members = list(app.members.select_related("student"))
+    log(None, "IMS_ATTENDANCE_VERIFIED", "EventApplication", app.id, {
+        "all_eligible": all(m.eligible for m in members),
+        "members": [{"usn": m.student.usn, "eligible": m.eligible, "overall": (m.attendance_snapshot or {}).get("overall")}
+                    for m in members]})
+
+
+def finalize(app, outcome):
+    """Flow step 9: set the final status, notify students/parents and write the closing audit record."""
+    app.status = outcome
+    app.save(update_fields=["status"])
+    sent = notify_parents(app, outcome)
+    summary = [{"step": ROLE_FLOW_STEP[s.role], "role": s.role, "approver": s.approver.employee_id, "status": s.status,
+                "remarks": s.remarks} for s in app.steps.select_related("approver")]
+    log(None, "APPLICATION_FINALIZED", "EventApplication", app.id,
+        {"outcome": outcome, "notifications_queued": sent, "steps": summary})
 
 
 @transaction.atomic
@@ -107,13 +173,12 @@ def act(step_id, user, decision, remarks=""):
     step.status = S.APPROVED if decision == "APPROVE" else S.REJECTED
     step.remarks, step.acted_at = remarks, timezone.now()
     step.save()
-    log(user, f"STEP_{step.status}", "ApprovalStep", step.id, {"role": step.role, "application": app.id, "remarks": remarks})
+    log(user, f"STEP_{step.status}", "ApprovalStep", step.id,
+        {"role": step.role, "flow_step": ROLE_FLOW_STEP[step.role], "application": app.id, "remarks": remarks})
 
     if decision == "REJECT":
         app.steps.filter(status__in=[S.WAITING, S.PENDING]).update(status=S.SKIPPED)
-        app.status = app.Status.REJECTED
-        app.save(update_fields=["status"])
-        notify_parents(app, "REJECTED")
+        finalize(app, app.Status.REJECTED)
         return step
 
     if app.steps.filter(stage=step.stage).exclude(status=S.APPROVED).exists():
@@ -122,8 +187,46 @@ def act(step_id, user, decision, remarks=""):
     if nxt:
         app.steps.filter(stage=nxt.stage, status=S.WAITING).update(status=S.PENDING)
     else:
-        app.status = app.Status.APPROVED
-        app.save(update_fields=["status"])
-        log(None, "APPLICATION_APPROVED", "EventApplication", app.id, {})
-        notify_parents(app, "APPROVED")
+        finalize(app, app.Status.APPROVED)
     return step
+
+
+def build_flow(app):
+    """The 9-step timeline for display: system steps derived from the application, human steps from ApprovalStep."""
+    steps = list(app.steps.select_related("approver"))
+    members = list(app.members.select_related("student"))
+    final = AuditLog.objects.filter(entity="EventApplication", entity_id=str(app.id), action="APPLICATION_FINALIZED").first()
+    out = []
+    for no, key, label in FLOW:
+        item = {"step": no, "key": key, "label": label, "status": "WAITING", "detail": "", "acted_at": None, "approvals": []}
+        if key == "SUBMISSION":
+            lead = next((m.student.usn for m in members if m.is_lead), app.applicant.usn)
+            item.update(status="DONE", acted_at=app.created_at, detail=f"Lead {lead}, {len(members)} member(s)")
+        elif key == "IMS_ATTENDANCE":
+            ok = sum(1 for m in members if m.eligible)
+            item.update(status="DONE" if ok == len(members) else "FAILED", acted_at=app.created_at,
+                        detail=f"{ok}/{len(members)} members meet the attendance rule")
+        elif key == "FINAL":
+            if final:
+                item.update(status="DONE", acted_at=final.ts,
+                            detail=f"{app.status}; notifications sent; audit record {final.hash[:10]}")
+        else:
+            group = [s for s in steps if ROLE_FLOW_STEP[s.role] == no]
+            item["approvals"] = [{"id": s.id, "role": s.role, "approver": s.approver.name, "status": s.status,
+                                  "remarks": s.remarks, "context": s.context, "acted_at": s.acted_at} for s in group]
+            sts = {s.status for s in group}
+            if not group:
+                item.update(status="NOT_REQUIRED", detail="No financial support / special requirement")
+            elif S.REJECTED in sts:
+                item["status"] = "REJECTED"
+            elif sts == {S.APPROVED}:
+                item["status"] = "APPROVED"
+            elif sts == {S.SKIPPED}:
+                item["status"] = "SKIPPED"
+            elif S.PENDING in sts or (S.APPROVED in sts and S.WAITING in sts):
+                item["status"] = "PENDING"
+            done = [s.acted_at for s in group if s.acted_at]
+            if done:
+                item["acted_at"] = max(done)
+        out.append(item)
+    return out
