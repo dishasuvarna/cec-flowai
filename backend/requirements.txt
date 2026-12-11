@@ -4,3 +4,8 @@ djangorestframework-simplejwt>=5.3
 django-cors-headers>=4.3
 psycopg[binary]>=3.1
 # optional: pgvector>=0.3 (semantic RAG), anthropic (LLM provider)
+python-dotenv>=1.0        # if you want a backend/.env file loaded automatically
+anthropic>=0.40           # only if you set LLM_PROVIDER=anthropic for the AI agents
+gunicorn>=22.0            # production server, instead of runserver
+whitenoise>=6.6           # serve static files (needs a settings.py change too)
+pgvector>=0.3
