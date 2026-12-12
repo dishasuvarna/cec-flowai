@@ -58,20 +58,15 @@ function Attendance({ att }) {
   if (!att.subjects.length) return <p className="meta">No attendance has been uploaded for you yet.</p>;
   return (
     <>
-      <div className="chips" style={{ marginTop: 0 }}>
-        <span className="chip brand">Average {att.average}%</span>
-        <span className="chip">Lowest {att.lowest}%</span>
-        <span className={att.below_threshold ? "chip" : "chip brand"} style={att.below_threshold ? { background: "var(--bad-bg)", color: "var(--bad)" } : undefined}>
-          {att.below_threshold ? `${att.below_threshold} below 85%` : "All subjects clear"}
-        </span>
-      </div>
       {att.subjects.map((s) => (
         <div className="att-row" key={s.code}>
-          <div className="top"><div><strong>{s.code}</strong> <span>{s.name}</span></div><strong className={`att-val ${s.percent >= 85 ? "ok" : "low"}`}>{s.percent}%</strong></div>
-          <div className={`bar ${s.percent >= 85 ? "" : "low"}`}><i style={{ width: `${Math.min(100, s.percent)}%` }} /></div>
+          <div className="top">
+            <div><strong>{s.code}</strong> <span>{s.name}{s.faculty ? ` · ${s.faculty}` : ""}</span></div>
+            <strong className="att-val">{s.percent}%</strong>
+          </div>
+          <div className="bar"><i style={{ width: `${Math.min(100, s.percent)}%` }} /></div>
         </div>
       ))}
-      <p className="meta">The marker on each bar is the 85% minimum for hackathon permission.</p>
     </>
   );
 }
@@ -139,6 +134,17 @@ export default function Profile() {
             <h3>Attendance by subject</h3>
             <Attendance att={st.attendance} />
           </section>
+          {st.leaves?.length > 0 && (
+            <section className="card">
+              <h3>Recent leave</h3>
+              {st.leaves.map((l) => (
+                <div key={l.id} className="contact">
+                  <div className="who"><strong>{l.label}</strong> <span className="meta">{new Date(l.start_date).toLocaleDateString("en-GB")}{l.end_date !== l.start_date ? ` to ${new Date(l.end_date).toLocaleDateString("en-GB")}` : ""}</span></div>
+                  <Status value={l.status} />
+                </div>
+              ))}
+            </section>
+          )}
         </>
       )}
 

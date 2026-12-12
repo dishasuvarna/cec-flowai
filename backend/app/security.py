@@ -40,6 +40,8 @@ def current_user(cred: HTTPAuthorizationCredentials = Depends(bearer),
         data = jwt.decode(cred.credentials, SECRET_KEY, algorithms=["HS256"])
     except jwt.PyJWTError:
         raise HTTPException(401, "Invalid or expired token")
+    if data.get("purpose"):          # calendar-feed tokens must never work as a login
+        raise HTTPException(401, "Invalid or expired token")
     user = db.get(User, int(data["sub"]))
     if not user:
         raise HTTPException(401, "User not found")

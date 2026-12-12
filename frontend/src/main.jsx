@@ -2,8 +2,8 @@ import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { api, token } from "./api";
 import { Avatar, Empty, Icon, useAction, useData } from "./ui";
-import Student, { StudentRequests } from "./Student";
-import { Approver, Attendance, AuditAndPolicies, CoordinatorRequests, Mentees, Tracking } from "./Staff";
+import Student, { StudentLeave, StudentRequests } from "./Student";
+import { Approver, Attendance, AuditAndPolicies, CoordinatorRequests, LeaveRequests, Mentees, SubjectAttendanceView, Tracking } from "./Staff";
 import AgentCenter from "./Agents";
 import Profile, { ROLE_LABELS } from "./Profile";
 import "./style.css";
@@ -91,14 +91,15 @@ function Login({ onDone }) {
 
 // [label, icon, element]; section headings are plain strings
 function buildTabs(me) {
-  const approver = [["Approvals", "check", <Approver me={me} />], ["My students", "users", <Mentees />]];
-  const audit = ["Audit and policies", "shield", <AuditAndPolicies />];
+  const approver = [["Approvals", "check", <Approver me={me} />], ["My students", "users", <Mentees />], ["Subject attendance", "file", <SubjectAttendanceView />], ["Leave requests", "inbox", <LeaveRequests me={me} />]];
+  const audit = ["Audit and policies", "shield", <AuditAndPolicies me={me} />];
   const agents = ["Agent center", "cpu", <AgentCenter me={me} />];
   const byRole = {
     student: [
       "Work",
       ["Hackathons", "flag", <Student me={me} />],
       ["Requests", "inbox", <StudentRequests />],
+      ["Leave", "user", <StudentLeave />],
       "Automation", agents,
     ],
     teacher: ["Work", ...approver, "Automation", agents, audit],

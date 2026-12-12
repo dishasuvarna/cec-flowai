@@ -62,7 +62,11 @@ def extract_hackathon_from_pdf(raw_bytes: bytes, filename: str = "hackathon.pdf"
             text = "\n".join((p.extract_text() or "") for p in pdf.pages[:5])
     except Exception:
         text = ""
+    return extract_hackathon_from_text(text, filename)
 
+
+def extract_hackathon_from_text(text: str, filename: str = "hackathon") -> dict:
+    """Same extraction for any text: a brochure PDF, a web page or a pasted announcement."""
     name = _match_field(text, ("Name of the Event", "Event Name", "Hackathon Name", "Hackathon", "Event", "Title"))
     if not name:
         lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 4]

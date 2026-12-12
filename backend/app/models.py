@@ -152,3 +152,105 @@ class AuditLog(Base):
     entity_id = Column(Integer, nullable=True)
     details = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class PolicyClause(Base):
+    """One retrievable clause of an institutional policy (the RAG knowledge base)."""
+    __tablename__ = "policy_clauses"
+    id = Column(Integer, primary_key=True)
+    policy_code = Column(String(40), nullable=False, index=True)
+    title = Column(String(200), nullable=False)
+    category = Column(String(40), nullable=False, index=True)
+    clause_no = Column(Integer, nullable=False)
+    text = Column(Text, nullable=False)
+    version = Column(Integer, default=1)
+    active = Column(Boolean, default=True)
+    source = Column(String(200), default="built-in")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AgentInsight(Base):
+    """Advisory output of the Reviewer Copilot / Auditor for one request (never a decision)."""
+    __tablename__ = "agent_insights"
+    id = Column(Integer, primary_key=True)
+    request_id = Column(Integer, ForeignKey("institutional_requests.id"), nullable=False, index=True)
+    agent = Column(String(80), nullable=False)
+    summary = Column(Text, default="")
+    suggestion = Column(String(30), default="")     # approve | reject | meet_in_person | review
+    confidence = Column(Float, nullable=True)
+    flags = Column(Text, default="[]")              # JSON list of strings
+    citations = Column(Text, default="[]")          # JSON list of {code, clause_no}
+    source = Column(String(10), default="rules")    # llm | rules
+    needs_attention = Column(Boolean, default=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Leave(Base):
+    """Sick leave or function (on-duty) leave of a student for a date range."""
+    __tablename__ = "leaves"
+    id = Column(Integer, primary_key=True)
+    usn = Column(String(20), nullable=False, index=True)
+    requester_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    leave_type = Column(String(10), nullable=False)          # sick | function
+    reason = Column(Text, default="")
+    start_date = Column(Date, nullable=False)
+    end_date = Column(Date, nullable=False)
+    # pending | approved | rejected
+    status = Column(String(10), default="pending")
+    assigned_to_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    decision_comment = Column(Text, default="")
+    doc_path = Column(String(300), nullable=True)            # e.g. medical certificate
+    source = Column(String(12), default="student")           # student | hackathon (auto-created)
+    team_id = Column(Integer, ForeignKey("teams.id"), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    decided_at = Column(DateTime, nullable=True)
+
+
+# ---------------------------------------------------------------- automation layer (new tables only,
+# so existing databases pick them up through create_all without any migration)
+class AutomationSetting(Base):
+    """HOD-editable switches for the Autopilot (key/value, falls back to env defaults)."""
+    __tablename__ = "automation_settings"
+    key = Column(String(60), primary_key=True)
+    value = Column(String(200), nullable=False)
+
+
+class ChannelLink(Base):
+    """A user's connection to an outside channel (Telegram chat) or their email preference."""
+    __tablename__ = "channel_links"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    channel = Column(String(20), nullable=False)       # email | telegram
+    address = Column(String(200), default="")          # telegram chat id (email uses User.email)
+    enabled = Column(Boolean, default=True)
+    verified = Column(Boolean, default=False)
+    link_code = Column(String(20), nullable=True, index=True)
+    __table_args__ = (UniqueConstraint("user_id", "channel"),)
+
+
+class Outbox(Base):
+    """Every outside message (email / Telegram / Slack-Teams webhook). Sent by the Delivery Agent."""
+    __tablename__ = "outbox"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    channel = Column(String(20), nullable=False)       # email | telegram | webhook
+    address = Column(String(300), default="")
+    subject = Column(String(200), default="")
+    body = Column(Text, nullable=False)
+    attachments = Column(Text, default="[]")           # JSON list of file paths
+    status = Column(String(10), default="pending", index=True)   # pending | sent | failed
+    attempts = Column(Integer, default=0)
+    error = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+    sent_at = Column(DateTime, nullable=True)
+
+
+class CertificateCheck(Base):
+    """Result of the Certificate Verification Agent for one uploaded certificate."""
+    __tablename__ = "certificate_checks"
+    id = Column(Integer, primary_key=True)
+    team_id = Column(Integer, ForeignKey("teams.id"), nullable=False, index=True)
+    usn = Column(String(20), nullable=False)
+    verified = Column(Boolean, default=False)
+    notes = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)

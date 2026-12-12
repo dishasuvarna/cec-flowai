@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "./api";
-import { AgentTrace, downloadFile, Empty, Form, Icon, RequestTrace, Status, Track, useAction, useData } from "./ui";
+import { AgentTrace, downloadFile, Empty, Form, Icon, RequestTrace, Status, Track, useAction, useData, SubjectAttendance } from "./ui";
 
 export default function Student({ me }) {
   const [teams, reloadTeams, error] = useData("/me/teams");
@@ -179,7 +179,7 @@ export default function Student({ me }) {
                     <th>Student</th>
                     <th>USN</th>
                     <th>Contact</th>
-                    <th>Min Attendance</th>
+                    <th>Attendance by subject</th>
                     <th>Status & Eligibility</th>
                   </tr>
                 </thead>
@@ -189,11 +189,7 @@ export default function Student({ me }) {
                       <td><strong>{m.name || m.usn}</strong>{m.usn === t.leader_usn ? " (Leader)" : ""}</td>
                       <td>{m.usn}</td>
                       <td>{m.phone || "-"}<small>{m.email || ""}</small></td>
-                      <td>
-                        {m.min_attendance != null ? (
-                          <span className={`att-val ${m.min_attendance >= 85 ? "ok" : "low"}`}>{m.min_attendance}%</span>
-                        ) : "N/A"}
-                      </td>
+                      <td><SubjectAttendance items={m.attendance} /></td>
                       <td>
                         <Status value={m.status} />
                         {m.flag && m.flag !== "ok" && <> <Status value={m.flag} /></>}
@@ -360,6 +356,84 @@ export function StudentRequests() {
           <RequestTrace id={r.id} />
         </section>
       ))}
+    </>
+  );
+}
+
+
+const fmtDate = (d) => new Date(d).toLocaleDateString("en-GB");
+
+export function StudentLeave() {
+  const [leaves, reload, error] = useData("/leaves");
+  const [run, note, busy] = useAction(reload);
+  const today = new Date().toISOString().slice(0, 10);
+  const [f, setF] = useState({ leave_type: "sick", start_date: today, end_date: today, reason: "" });
+  const [file, setFile] = useState(null);
+
+  const submit = (e) => {
+    e.preventDefault();
+    const fd = new FormData();
+    Object.entries(f).forEach(([k, v]) => fd.append(k, v));
+    if (file) fd.append("file", file);
+    run(async () => { await api("/leaves", fd); setF({ ...f, reason: "" }); setFile(null); },
+      "Leave request sent to your reviewer");
+  };
+
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">Leave</div>
+          <h1>Sick and function leave</h1>
+          <p>Sick leave goes to your Teacher Guardian and function leave to your Class Advisor. Approved leave is shown to your subject teachers next to your attendance. Approved hackathon teams add function leave for you automatically.</p>
+        </div>
+      </div>
+      {note}
+      {error && <p className="msg bad">{error}</p>}
+      <section className="card">
+        <h2>Apply for leave</h2>
+        <form onSubmit={submit}>
+          <div className="grid-2">
+            <label>Type
+              <select value={f.leave_type} onChange={(e) => setF({ ...f, leave_type: e.target.value })}>
+                <option value="sick">Sick leave</option>
+                <option value="function">Function leave (college function / event)</option>
+              </select>
+            </label>
+            <label>From<input type="date" value={f.start_date} onChange={(e) => setF({ ...f, start_date: e.target.value, end_date: e.target.value > f.end_date ? e.target.value : f.end_date })} required /></label>
+            <label>To<input type="date" min={f.start_date} value={f.end_date} onChange={(e) => setF({ ...f, end_date: e.target.value })} required /></label>
+          </div>
+          <label>{f.leave_type === "sick" ? "Reason" : "Function name and reason"}
+            <textarea rows={3} value={f.reason} onChange={(e) => setF({ ...f, reason: e.target.value })} required
+              placeholder={f.leave_type === "sick" ? "Fever, doctor advised rest" : "Volunteering at Tech Fest"} />
+          </label>
+          <label>{f.leave_type === "sick" ? "Medical certificate (optional, PDF/JPG/PNG)" : "Invitation or proof (optional)"}
+            <input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={(e) => setFile(e.target.files[0])} />
+          </label>
+          <div className="actions"><button disabled={busy}>Send request</button></div>
+        </form>
+      </section>
+      <section className="card">
+        <h2>My leave</h2>
+        {leaves.length === 0 ? <Empty icon="inbox">No leave requests yet.</Empty> : (
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Type</th><th>Dates</th><th>Reason</th><th>Reviewer</th><th>Status</th></tr></thead>
+              <tbody>
+                {leaves.map((l) => (
+                  <tr key={l.id}>
+                    <td><strong>{l.label}</strong>{l.source === "hackathon" && <small>Auto from hackathon team</small>}</td>
+                    <td>{fmtDate(l.start_date)}{l.end_date !== l.start_date ? ` to ${fmtDate(l.end_date)}` : ""}</td>
+                    <td>{l.reason}{l.decision_comment && <small>Remark: {l.decision_comment}</small>}</td>
+                    <td>{l.assigned_to_name || "-"}</td>
+                    <td><Status value={l.status} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </>
   );
 }

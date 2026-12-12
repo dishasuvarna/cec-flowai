@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "./api";
-import { downloadFile, Empty, Icon, RequestTrace, Status, Track, useAction, useData } from "./ui";
+import { downloadFile, Empty, Icon, RequestTrace, ReviewerBrief, Status, SubjectAttendance, Track, useAction, useData } from "./ui";
 
 function Request({ item, role, run }) {
   const { team, stage } = item;
@@ -42,7 +42,7 @@ function Request({ item, role, run }) {
               <th>Student</th>
               <th>USN</th>
               <th>Contact</th>
-              <th>Min Att.</th>
+              <th>Attendance by subject</th>
               <th>Status & Remarks</th>
             </tr>
           </thead>
@@ -64,11 +64,7 @@ function Request({ item, role, run }) {
                 <td><strong>{m.name || m.usn}</strong></td>
                 <td>{m.usn}</td>
                 <td>{m.phone || "-"}<small>{m.email || ""}</small></td>
-                <td>
-                  {m.min_attendance != null ? (
-                    <span className={`att-val ${m.min_attendance >= 85 ? "ok" : "low"}`}>{m.min_attendance}%</span>
-                  ) : "N/A"}
-                </td>
+                <td><SubjectAttendance items={m.attendance} /></td>
                 <td>
                   <Status value={m.status} />
                   {role === "hod" && m.status === "rejected" && (
@@ -121,6 +117,7 @@ function InstitutionalRequestCard({ req, run }) {
       </div>
       <p style={{ margin: "6px 0 10px" }}>{req.description}</p>
       <p className="msg"><strong>Policy matched:</strong> {req.policy_matched}</p>
+      <ReviewerBrief id={req.id} />
       <RequestTrace id={req.id} />
       {req.status === "pending" || req.status === "meet_in_person" ? (
         <>
@@ -291,7 +288,7 @@ export function Tracking({ role }) {
                   <th>Student Name</th>
                   <th>USN</th>
                   <th>Contact</th>
-                  <th>Min Att.</th>
+                  <th>Attendance by subject</th>
                   <th>Certificate</th>
                 </tr>
               </thead>
@@ -301,11 +298,7 @@ export function Tracking({ role }) {
                     <td><strong>{m.name}</strong></td>
                     <td>{m.usn}</td>
                     <td>{m.phone || m.email}</td>
-                    <td>
-                      {m.min_attendance != null ? (
-                        <span className={`att-val ${m.min_attendance >= 85 ? "ok" : "low"}`}>{m.min_attendance}%</span>
-                      ) : "N/A"}
-                    </td>
+                    <td><SubjectAttendance items={m.attendance} /></td>
                     <td>
                       {m.certificate ? (
                         <button className="plain sm" onClick={() => run(() => downloadFile(`/teams/${t.id}/certificates/${m.usn}`, `${m.usn}-certificate.pdf`))}>
@@ -346,24 +339,34 @@ function StudentRosterTable({ title, subtitle, rows }) {
                 <th>Student Name</th>
                 <th>Phone</th>
                 <th>Email</th>
-                <th>Min Attendance</th>
               </tr>
             </thead>
-            <tbody>
-              {rows.map((s) => (
-                <tr key={s.usn}>
+            {rows.map((s) => (
+              <tbody key={s.usn} className="student-block">
+                <tr>
                   <td><strong>{s.usn}</strong></td>
                   <td>{s.name}</td>
                   <td>{s.phone || "-"}</td>
                   <td>{s.email}</td>
-                  <td>
-                    {s.min_attendance != null ? (
-                      <span className={`att-val ${s.min_attendance >= 85 ? "ok" : "low"}`}>{s.min_attendance}%</span>
-                    ) : "N/A"}
+                </tr>
+                <tr className="att-under">
+                  <td colSpan={4}>
+                    {(s.attendance || []).length === 0 ? (
+                      <span className="meta">No attendance uploaded</span>
+                    ) : (
+                      <div className="att-grid">
+                        {s.attendance.map((a) => (
+                          <div key={a.code} className={`att-cell ${a.percent < 85 ? "low" : ""}`} title={a.faculty ? `${a.name} · ${a.faculty}` : a.name}>
+                            <span>{a.code}</span>
+                            <strong>{a.percent}%</strong>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </td>
                 </tr>
-              ))}
-            </tbody>
+              </tbody>
+            ))}
           </table>
         </div>
       )}
@@ -426,9 +429,44 @@ export function CoordinatorRequests() {
   );
 }
 
-export function AuditAndPolicies() {
+function PolicyUpload({ onDone }) {
+  const [f, setF] = useState({ code: "", title: "", category: "purchase_approval", text: "" });
+  const [file, setFile] = useState(null);
+  const [run, note, busy] = useAction(onDone);
+  const submit = () => {
+    const fd = new FormData();
+    Object.entries(f).forEach(([k, v]) => fd.append(k, v));
+    if (file) fd.append("file", file);
+    run(() => api("/admin/policies", fd), "Policy published. The Policy Retrieval Agent will use it from now on");
+  };
+  return (
+    <details>
+      <summary>Add or update a policy</summary>
+      <p className="meta">Paste the text or upload a PDF/text file. Using an existing Policy ID publishes the next version.</p>
+      <div className="grid-2">
+        <label>Policy ID<input value={f.code} onChange={(e) => setF({ ...f, code: e.target.value })} placeholder="POL-LAB-01" /></label>
+        <label>Title<input value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} placeholder="Lab Equipment Policy" /></label>
+      </div>
+      <label>Category
+        <select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}>
+          <option value="purchase_approval">Purchase approval</option>
+          <option value="student_grievance">Student grievance</option>
+          <option value="event_permission">Event permission</option>
+        </select>
+      </label>
+      <label>Policy text (numbered clauses work best)
+        <textarea rows={4} value={f.text} onChange={(e) => setF({ ...f, text: e.target.value })} />
+      </label>
+      <label>or upload a file<input type="file" accept=".pdf,.txt,.md" onChange={(e) => setFile(e.target.files[0])} /></label>
+      <div className="actions"><button disabled={busy || !f.code || !f.title} onClick={submit}>Publish policy</button></div>
+      {note}
+    </details>
+  );
+}
+
+export function AuditAndPolicies({ me }) {
   const [logs, reloadLogs] = useData("/audit-logs");
-  const [policies] = useData("/policies");
+  const [policies, reloadPolicies] = useData("/policies");
   return (
     <>
       <div className="page-head">
@@ -442,6 +480,7 @@ export function AuditAndPolicies() {
 
       <section className="card">
         <h2>Active policies</h2>
+        {me?.role === "hod" && <PolicyUpload onDone={reloadPolicies} />}
         <div className="table-wrap">
           <table>
             <thead>
@@ -454,7 +493,7 @@ export function AuditAndPolicies() {
             <tbody>
               {policies.map((p) => (
                 <tr key={p.id}>
-                  <td><strong>{p.id}</strong></td>
+                  <td><strong>{p.id}</strong><div className="meta">v{p.version} · {p.clauses?.length || 0} clauses</div></td>
                   <td><Status value={p.category} /></td>
                   <td><strong>{p.title}:</strong> {p.rule}</td>
                 </tr>
@@ -495,6 +534,132 @@ export function AuditAndPolicies() {
           </div>
         )}
       </section>
+    </>
+  );
+}
+
+
+const fmtD = (d) => new Date(d).toLocaleDateString("en-GB");
+
+export function LeaveRequests({ me }) {
+  const [leaves, reload, error] = useData("/leaves");
+  const [run, note] = useAction(reload);
+  const [comment, setComment] = useState({});
+  const decide = (l, decision) =>
+    run(() => api(`/leaves/${l.id}/decide`, { decision, comment: comment[l.id] || "" }), `Leave ${decision}d`);
+  const pending = leaves.filter((l) => l.status === "pending");
+  const done = leaves.filter((l) => l.status !== "pending");
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">Leave</div>
+          <h1>Leave requests</h1>
+          <p>Sick leave and function leave from your students. Approved leave appears beside attendance for every subject teacher.</p>
+        </div>
+        <button className="plain sm" onClick={reload}><Icon name="refresh" size={14} /> Refresh</button>
+      </div>
+      {note}
+      {error && <p className="msg warn">{error}</p>}
+      {pending.length === 0 && <section className="card"><Empty icon="inbox">No leave requests waiting for you.</Empty></section>}
+      {pending.map((l) => (
+        <section className="card" key={l.id}>
+          <div className="card-head">
+            <div>
+              <h2>{l.student_name} <span className="meta">{l.usn}</span> <Status value="pending" /></h2>
+              <p className="meta"><strong>{l.label}</strong> · {fmtD(l.start_date)}{l.end_date !== l.start_date ? ` to ${fmtD(l.end_date)}` : ""}</p>
+            </div>
+          </div>
+          <p style={{ margin: "6px 0 10px" }}>{l.reason}</p>
+          {l.has_document && (
+            <button className="plain sm" onClick={() => run(() => downloadFile(`/leaves/${l.id}/document`, `leave-${l.usn}.pdf`))}>View attachment</button>
+          )}
+          <label>Remark (optional)
+            <input value={comment[l.id] || ""} onChange={(e) => setComment({ ...comment, [l.id]: e.target.value })} />
+          </label>
+          <div className="actions">
+            <button onClick={() => decide(l, "approve")}>Approve</button>
+            <button className="danger" onClick={() => decide(l, "reject")}>Reject</button>
+          </div>
+        </section>
+      ))}
+      {done.length > 0 && (
+        <section className="card">
+          <h2>Decided</h2>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Student</th><th>Type</th><th>Dates</th><th>Status</th></tr></thead>
+              <tbody>
+                {done.map((l) => (
+                  <tr key={l.id}>
+                    <td><strong>{l.student_name}</strong><small>{l.usn}</small></td>
+                    <td>{l.label}</td>
+                    <td>{fmtD(l.start_date)}{l.end_date !== l.start_date ? ` to ${fmtD(l.end_date)}` : ""}</td>
+                    <td><Status value={l.status} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+    </>
+  );
+}
+
+export function SubjectAttendanceView() {
+  const [day, setDay] = useState(new Date().toISOString().slice(0, 10));
+  const [subjects, reload, error] = useData(`/me/subject-attendance?on=${day}`);
+  const [q, setQ] = useState("");
+  const match = (st) => !q || st.usn.toLowerCase().includes(q.toLowerCase()) || st.name.toLowerCase().includes(q.toLowerCase());
+  return (
+    <>
+      <div className="page-head">
+        <div>
+          <div className="eyebrow">Classes</div>
+          <h1>Subject attendance</h1>
+          <p>Attendance of your students in each subject you teach. Students on approved sick or function leave on the chosen date are marked.</p>
+        </div>
+        <button className="plain sm" onClick={reload}><Icon name="refresh" size={14} /> Refresh</button>
+      </div>
+      {error && <p className="msg warn">{error}</p>}
+      <section className="card">
+        <div className="grid-2">
+          <label>Search student<input value={q} onChange={(e) => setQ(e.target.value)} placeholder="USN or name" /></label>
+          <label>Leave on date<input type="date" value={day} onChange={(e) => setDay(e.target.value)} /></label>
+        </div>
+      </section>
+      {subjects.length === 0 && <section className="card"><Empty icon="inbox">You have no subjects assigned.</Empty></section>}
+      {subjects.map((sub) => {
+        const away = sub.students.filter((st) => st.leave).length;
+        return (
+          <section className="card" key={sub.code}>
+            <h2>{sub.code} <span className="meta">{sub.name}</span></h2>
+            {away > 0 && <p className="meta">{away} student(s) on approved leave on {fmtD(day)}</p>}
+            {sub.students.length === 0 ? <p className="meta">No attendance uploaded for this subject yet.</p> : (
+              <div className="table-wrap">
+                <table>
+                  <thead><tr><th>USN</th><th>Student</th><th>Attendance</th><th>Leave on {fmtD(day)}</th></tr></thead>
+                  <tbody>
+                    {sub.students.filter(match).map((st) => (
+                      <tr key={st.usn}>
+                        <td><strong>{st.usn}</strong></td><td>{st.name}</td>
+                        <td>
+                          <strong className="att-val">{st.percent}%</strong>
+                          <div className="bar" style={{ maxWidth: 160, marginTop: 4 }}><i style={{ width: `${Math.min(100, st.percent)}%` }} /></div>
+                        </td>
+                        <td>{st.leave
+                          ? <span className={`chip leave-${st.leave.type}`}>{st.leave.label} · {fmtD(st.leave.start_date)}{st.leave.end_date !== st.leave.start_date ? ` to ${fmtD(st.leave.end_date)}` : ""}</span>
+                          : <span className="meta">-</span>}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        );
+      })}
     </>
   );
 }

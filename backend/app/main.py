@@ -13,12 +13,13 @@ from openpyxl import load_workbook
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from . import agents
+from . import agents, attendance_sync, autopilot, automation_api, certs, chaser, leaves as leaves_mod, policy_store, scheduler
 from . import workflow as wf
 from .config import ATTENDANCE_MIN, BROCHURE_DIR, CERT_DIR, MAX_HACKATHONS_PER_SEM
 from .db import Base, SessionLocal, engine, get_db
 from .models import (Approval, Attendance, AuditLog, Certificate, Hackathon, InstitutionalRequest,
-                     Notification, Subject, Team, TeamMember, User)
+                     Notification, PolicyClause, Subject, Team, TeamMember, User)
+from .models import AgentInsight
 from .pdf_extract import extract_hackathon_from_pdf
 from .rules import count_hackathons, find_overlap
 from .security import current_user, make_token, require, verify_password
@@ -27,24 +28,15 @@ from .security import current_user, make_token, require, verify_password
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(engine)
-    task = asyncio.create_task(_escalation_loop())
+    tasks = scheduler.start()
     yield
-    task.cancel()
-
-
-async def _escalation_loop():
-    """Escalation Agent runs on its own every 30 minutes."""
-    while True:
-        await asyncio.sleep(1800)
-        try:
-            with SessionLocal() as db:
-                if agents.run_escalation_sweep(db, log_idle=False):
-                    db.commit()
-        except Exception:   # never let the background agent crash the server
-            pass
+    for t in tasks:
+        t.cancel()
 
 
 app = FastAPI(title="Hackathon Permission Portal", lifespan=lifespan)
+app.include_router(leaves_mod.router)
+app.include_router(automation_api.router)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
@@ -122,13 +114,12 @@ def team_view(db: Session, t: Team) -> dict:
     for m in db.query(TeamMember).filter(TeamMember.team_id == t.id).all():
         u = db.query(User).filter(User.usn == m.usn).first()
         att_rows = db.query(Attendance).filter(Attendance.usn == m.usn).all()
-        att_list = [{"code": db.get(Subject, a.subject_id).code, "percent": a.percent} for a in att_rows]
-        min_att = min((a.percent for a in att_rows), default=None)
+        att_list = _subject_list(db, att_rows)
         members.append({"usn": m.usn, "status": m.status, "flag": m.flag, "reason": m.reason,
                         "hod_override": m.hod_override,
                         "name": u.name if u else None, "email": u.email if u else None,
                         "phone": u.phone if u else None,
-                        "min_attendance": min_att, "attendance": att_list})
+                        "attendance": att_list})
     approvals = [{"id": a.id, "stage": a.stage, "assignee_id": a.assignee_id, "status": a.status,
                   "subjects": a.subjects, "usns": a.usns, "comment": a.comment}
                  for a in db.query(Approval).filter(Approval.team_id == t.id).order_by(Approval.id)]
@@ -191,18 +182,21 @@ class ProfileIn(BaseModel):
     phone: Optional[str] = None
 
 
+def _subject_list(db: Session, rows) -> list:
+    """Raw per-subject attendance with the subject's faculty. No minimum or average is calculated."""
+    out = []
+    for r in rows:
+        sub = db.get(Subject, r.subject_id)
+        t = db.get(User, sub.teacher_id) if sub and sub.teacher_id else None
+        out.append({"code": sub.code if sub else "?", "name": sub.name if sub else "",
+                    "faculty": t.name if t else None, "percent": r.percent})
+    out.sort(key=lambda x: x["code"])
+    return out
+
+
 def _att_summary(db: Session, usn: str) -> dict:
     rows = db.query(Attendance).filter(Attendance.usn == usn).all()
-    subjects = []
-    for r in rows:
-        s = db.get(Subject, r.subject_id)
-        subjects.append({"code": s.code if s else "?", "name": s.name if s else "", "percent": r.percent})
-    subjects.sort(key=lambda x: x["percent"])
-    pcts = [x["percent"] for x in subjects]
-    return {"subjects": subjects,
-            "lowest": min(pcts) if pcts else None,
-            "average": round(sum(pcts) / len(pcts), 1) if pcts else None,
-            "below_threshold": len([p for p in pcts if p < ATTENDANCE_MIN])}
+    return {"subjects": _subject_list(db, rows)}
 
 
 @app.get("/me/profile")
@@ -231,6 +225,9 @@ def my_profile(u: User = Depends(current_user), db: Session = Depends(get_db)):
             "hackathons_this_sem": count_hackathons(db, u.usn, cur) if cur else 0,
             "hackathon_limit": MAX_HACKATHONS_PER_SEM,
             "teams": [{"id": t.id, "name": t.name, "status": t.status} for t in teams],
+            "leaves": [leaves_mod.view(db, x) for x in
+                       db.query(leaves_mod.Leave).filter(leaves_mod.Leave.usn == u.usn)
+                       .order_by(leaves_mod.Leave.id.desc()).limit(5).all()],
         }
     else:
         taught = db.query(Subject).filter(Subject.teacher_id == u.id).all()
@@ -267,15 +264,14 @@ def my_mentees(u: User = Depends(require("teacher", "tg", "ca", "hod", "coordina
     def serialize(students):
         out = []
         for s in students:
-            att = db.query(Attendance.percent).filter(Attendance.usn == s.usn).all()
-            min_att = min((p for (p,) in att), default=None)
+            att = _subject_list(db, db.query(Attendance).filter(Attendance.usn == s.usn).all())
             out.append({
                 "id": s.id,
                 "usn": s.usn,
                 "name": s.name,
                 "email": s.email,
                 "phone": s.phone,
-                "min_attendance": min_att,
+                "attendance": att,
             })
         return out
 
@@ -285,6 +281,28 @@ def my_mentees(u: User = Depends(require("teacher", "tg", "ca", "hod", "coordina
         "tg_students": serialize(tg_students),
         "ca_students": serialize(ca_students),
     }
+
+
+@app.get("/me/subject-attendance")
+def my_subject_attendance(on: Optional[date] = None,
+                          u: User = Depends(require("teacher", "tg", "ca", "hod", "coordinator")),
+                          db: Session = Depends(get_db)):
+    """Faculty view: for every subject this person teaches, each student's attendance in that subject,
+    plus the approved sick / function leave that covers the chosen date (default today)."""
+    from .models import Leave
+    day = on or date.today()
+    on_leave = {}
+    for lv in db.query(Leave).filter(Leave.status == "approved", Leave.start_date <= day, Leave.end_date >= day).all():
+        on_leave[lv.usn] = {"type": lv.leave_type, "label": leaves_mod.LABEL[lv.leave_type],
+                            "start_date": lv.start_date, "end_date": lv.end_date}
+    out = []
+    for sub in db.query(Subject).filter(Subject.teacher_id == u.id).order_by(Subject.code).all():
+        rows = (db.query(Attendance, User).join(User, User.usn == Attendance.usn)
+                .filter(Attendance.subject_id == sub.id).order_by(Attendance.usn).all())
+        out.append({"code": sub.code, "name": sub.name, "date": day,
+                    "students": [{"usn": a.usn, "name": st.name, "percent": a.percent,
+                                  "leave": on_leave.get(a.usn)} for a, st in rows]})
+    return out
 
 
 @app.get("/notifications")
@@ -392,28 +410,8 @@ def list_staff(_: User = Depends(require("teacher", "tg", "ca", "hod")), db: Ses
 async def upload_attendance(file: UploadFile = File(...), _: User = Depends(require("hod")),
                             db: Session = Depends(get_db)):
     """Excel columns (row 1 = header): usn | subject_code | percent"""
-    wb = load_workbook(io.BytesIO(await file.read()), read_only=True, data_only=True)
-    ws = wb.active
-    subjects = {s.code: s.id for s in db.query(Subject).all()}
-    done, errors = 0, []
-    for i, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
-        if not row or not row[0]:
-            continue
-        usn, code, pct = str(row[0]).strip().upper(), str(row[1]).strip(), row[2]
-        if code not in subjects:
-            errors.append(f"row {i}: unknown subject {code}")
-            continue
-        try:
-            pct = float(pct)
-        except (TypeError, ValueError):
-            errors.append(f"row {i}: bad percent {pct}")
-            continue
-        rec = db.query(Attendance).filter_by(usn=usn, subject_id=subjects[code]).first()
-        if rec:
-            rec.percent = pct
-        else:
-            db.add(Attendance(usn=usn, subject_id=subjects[code], percent=pct))
-        done += 1
+    done, errors, touched = attendance_sync.apply_rows(db, attendance_sync.rows_from_xlsx(await file.read()))
+    attendance_sync.alert_low_attendance(db, touched)      # Attendance Watch Agent
     db.commit()
     return {"rows_saved": done, "errors": errors}
 
@@ -625,10 +623,15 @@ def upload_certificate(team_id: int, file: UploadFile = File(...), usn: Optional
         cert.filename, cert.path = file.filename, str(dest)
     else:
         db.add(Certificate(team_id=t.id, usn=target, filename=file.filename, path=str(dest)))
-    for c in db.query(User).filter(User.role == "coordinator").all():
-        wf.notify(db, c.id, f"Certificate uploaded: {target} ({t.name})")
+    chk = certs.verify(db, t, target, str(dest))      # Certificate Verification Agent
+    autopilot.log(db, f"Certificate {'verified' if chk.verified else 'needs a human look'}: {target}", "team", t.id, chk.notes)
+    completed = autopilot.try_complete_team(db, t)
+    if not completed:
+        for c in db.query(User).filter(User.role == "coordinator").all():
+            wf.notify(db, c.id, f"Certificate uploaded: {target} ({t.name}). "
+                                + ("Verified automatically." if chk.verified else chk.notes), push=False)
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "verified": chk.verified, "notes": chk.notes, "team_completed": completed}
 
 
 @app.get("/teams/{team_id}/certificates/{usn}")
@@ -671,7 +674,6 @@ def complete(team_id: int, _: User = Depends(require("coordinator")), db: Sessio
 
 
 # ------------------------------------------------------------------ HST-01 Multi-Agent Workflows
-INSTITUTIONAL_POLICIES = agents.POLICIES
 
 
 def _req_view(db: Session, r: InstitutionalRequest) -> dict:
@@ -697,8 +699,63 @@ def _req_view(db: Session, r: InstitutionalRequest) -> dict:
 
 
 @app.get("/policies")
-def list_policies(_: User = Depends(current_user)):
-    return INSTITUTIONAL_POLICIES
+def list_policies(_: User = Depends(current_user), db: Session = Depends(get_db)):
+    policy_store.ensure_default_policies(db)
+    db.commit()
+    return policy_store.policy_summaries(db)
+
+
+@app.get("/policies/search")
+def search_policies(q: str, category: Optional[str] = None, _: User = Depends(current_user),
+                    db: Session = Depends(get_db)):
+    """Shows exactly what the Policy Retrieval Agent would retrieve for a piece of text."""
+    policy_store.ensure_default_policies(db)
+    db.commit()
+    return policy_store.retrieve(db, q, category, k=5)
+
+
+@app.post("/admin/policies")
+async def upload_policy(code: str = Form(...), title: str = Form(...), category: str = Form(...),
+                        text: Optional[str] = Form(None), file: Optional[UploadFile] = File(None),
+                        u: User = Depends(require("hod")), db: Session = Depends(get_db)):
+    """HOD adds a policy (text or PDF/txt file). Same code again = next version; old clauses are kept inactive."""
+    if category not in ("event_permission", "student_grievance", "purchase_approval"):
+        raise HTTPException(400, "category must be event_permission, student_grievance or purchase_approval")
+    body, source = (text or "").strip(), "typed text"
+    if file is not None:
+        raw = await file.read()
+        source = file.filename or "upload"
+        if source.lower().endswith(".pdf"):
+            import pdfplumber
+            try:
+                with pdfplumber.open(io.BytesIO(raw)) as pdf:
+                    body = "\n".join((pg.extract_text() or "") for pg in pdf.pages)
+            except Exception:
+                raise HTTPException(400, "Could not read that PDF")
+        else:
+            body = raw.decode("utf-8", errors="ignore")
+    if len(body.strip()) < 30:
+        raise HTTPException(400, "Policy text is empty or too short")
+    version = policy_store.add_policy(db, code.strip().upper(), title.strip(), category, body, source)
+    log_audit(db, u, "Policy Retrieval Agent", f"Policy {code.strip().upper()} v{version} published",
+              "policy", None, f"{title} ({source})")
+    db.commit()
+    return next(p for p in policy_store.policy_summaries(db) if p["id"] == code.strip().upper())
+
+
+@app.get("/requests/{req_id}/insights")
+def request_insights(req_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Reviewer Copilot brief + Auditor second opinion. Visible to the reviewer, HOD and coordinator only."""
+    r = db.get(InstitutionalRequest, req_id)
+    if not r:
+        raise HTTPException(404, "Request not found")
+    if u.role == "student" or (u.role not in ("hod", "coordinator") and r.assigned_to_id != u.id):
+        raise HTTPException(403, "Only the assigned reviewer can see the AI brief")
+    import json as _json
+    rows = db.query(AgentInsight).filter(AgentInsight.request_id == req_id).order_by(AgentInsight.id).all()
+    return [{"agent": i.agent, "summary": i.summary, "suggestion": i.suggestion, "confidence": i.confidence,
+             "flags": _json.loads(i.flags or "[]"), "citations": _json.loads(i.citations or "[]"),
+             "source": i.source, "needs_attention": i.needs_attention} for i in rows]
 
 
 @app.post("/requests")
@@ -801,6 +858,6 @@ def agent_overview(u: User = Depends(current_user), db: Session = Depends(get_db
 @app.post("/agents/sweep")
 def agent_sweep(u: User = Depends(require("hod", "coordinator")), db: Session = Depends(get_db)):
     """Manually trigger the Escalation Agent (it also runs automatically in the background)."""
-    steps = agents.run_escalation_sweep(db)
+    steps = agents.run_escalation_sweep(db) + chaser.run_chaser_sweep(db)
     db.commit()
     return [agents.step_dict(x) for x in steps]

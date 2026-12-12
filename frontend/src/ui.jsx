@@ -175,3 +175,45 @@ export function RequestTrace({ id }) {
     </details>
   );
 }
+
+
+// AI brief for the reviewer: Copilot summary + suggestion, Auditor second opinion, cited policy clauses.
+export function ReviewerBrief({ id }) {
+  const [items, setItems] = useState(null);
+  useEffect(() => { api(`/requests/${id}/insights`).then(setItems, () => setItems([])); }, [id]);
+  if (!items || items.length === 0) return null;
+  const cop = items.find((i) => i.agent === "Reviewer Copilot");
+  const aud = items.find((i) => i.agent === "Auditor Agent");
+  return (
+    <div className={`brief ${aud?.needs_attention ? "attention" : ""}`}>
+      <div className="brief-head"><Icon name="cpu" size={15} /> AI brief <span className="meta">advisory only, you decide</span></div>
+      {cop && (
+        <p><strong>Copilot suggests: {cop.suggestion.replaceAll("_", " ")}.</strong> {cop.summary}
+          {cop.source === "llm" && <span className="tag">LLM</span>}</p>
+      )}
+      {[...(cop?.flags || []), ...(aud?.flags || [])].length > 0 && (
+        <ul className="brief-flags">
+          {(cop?.flags || []).map((f, i) => <li key={`c${i}`}>{f}</li>)}
+          {(aud?.flags || []).map((f, i) => <li key={`a${i}`} className="auditor"><b>Auditor:</b> {f}</li>)}
+        </ul>
+      )}
+      {aud && !aud.needs_attention && <p className="meta">Auditor agrees: no conflicts found.</p>}
+      {cop?.citations?.length > 0 && (
+        <details><summary>Policy clauses used ({cop.citations.length})</summary>
+          {cop.citations.map((c, i) => <p key={i} className="meta"><strong>{c.code} cl.{c.clause_no}</strong>: {c.text}</p>)}
+        </details>
+      )}
+    </div>
+  );
+}
+
+
+// Raw per-subject attendance as small chips. No minimum, average or pass/fail colouring.
+export function SubjectAttendance({ items }) {
+  if (!items || items.length === 0) return <span className="meta">No attendance uploaded</span>;
+  return (
+    <div className="att-chips">
+      {items.map((a) => <span key={a.code} className="chip" title={a.name || a.code}>{a.code} <strong>{a.percent}%</strong></span>)}
+    </div>
+  );
+}

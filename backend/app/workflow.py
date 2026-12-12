@@ -3,7 +3,9 @@ from datetime import datetime
 
 from sqlalchemy.orm import Session
 
+from .config import LETTER_DIR
 from .models import Approval, Hackathon, Subject, Team, TeamMember, User
+from . import autopilot, leaves
 from .notify import notify, notify_usn
 from .pdf import generate_letter
 from .rules import affected_subject_ids, find_overlap, member_check
@@ -44,8 +46,9 @@ def effective_assignee(db: Session, user_id: int) -> int:
 def add_approval(db, team, stage, approver_id, subjects="", usns=""):
     db.add(Approval(team_id=team.id, stage=stage, assignee_id=effective_assignee(db, approver_id),
                     original_assignee_id=approver_id, subjects=subjects, usns=usns))
-    notify(db, effective_assignee(db, approver_id),
-           f"New {stage.upper()} approval request: team '{team.name}'")
+    if not autopilot.will_auto(db, team, stage):    # no point pinging someone for a step the Autopilot clears
+        notify(db, effective_assignee(db, approver_id),
+               f"New {stage.upper()} approval request: team '{team.name}'")
 
 
 # ---------------------------------------------------------------- submit
@@ -109,6 +112,8 @@ def start_stage(db: Session, team: Team):
 
     if created == 0:   # nothing to approve at this stage (e.g. no classes on those days)
         advance(db, team)
+    else:
+        autopilot.run_team_stage(db, team)
 
 
 def advance(db: Session, team: Team):
@@ -122,8 +127,14 @@ def advance(db: Session, team: Team):
 def finalize(db: Session, team: Team):
     team.status = "approved"
     team.letter_path = generate_letter(db, team)
+    leaves.sync_function_leave(db, team)      # approved hackathon = function leave for every active member
+    from .calendar_ics import build_ics          # Calendar Agent: .ics goes out with the letter
+    ics_path = LETTER_DIR / f"team{team.id}.ics"
+    ics_path.write_text(build_ics([team], db, team.name), encoding="utf-8")
+    files = [p for p in (team.letter_path, str(ics_path)) if p]
     for m in active_members(db, team):
-        notify_usn(db, m.usn, f"Team '{team.name}' is fully approved. Letter is ready.")
+        notify_usn(db, m.usn, f"Team '{team.name}' is fully approved. Letter is ready.",
+                   subject=f"Approved: {team.name}", attachments=files)
     # CA/TG get the letter, coordinator gets the team for tracking
     for m in active_members(db, team):
         u = db.query(User).filter(User.usn == m.usn).first()
@@ -221,6 +232,7 @@ def change_dates(db: Session, team: Team, start, end):
                                              TeamMember.status == "rejected").all():
             m.status = "accepted"    # re-evaluated from scratch with the new dates
         team.letter_path = None
+        leaves.remove_team_leave(db, team)    # recreated when the team is approved again
         submit_team(db, team)
         msg += ". Approval process restarted."
 

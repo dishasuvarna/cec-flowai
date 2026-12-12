@@ -10,6 +10,7 @@ To plug in an LLM later, only ClassificationAgent.run needs to change.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -19,31 +20,12 @@ from typing import Callable, List, Optional
 from sqlalchemy.orm import Session
 
 from .config import ATTENDANCE_MIN, MAX_HACKATHONS_PER_SEM
-from .models import (Approval, Attendance, AuditLog, Hackathon, InstitutionalRequest, Team,
-                     TeamMember, User)
+from . import channels, llm, policy_store
+from .models import (AgentInsight, Approval, Attendance, AuditLog, Hackathon, InstitutionalRequest,
+                     Team, TeamMember, User)
 from .notify import notify
 
 # --------------------------------------------------------------------------- policies
-POLICIES = [
-    {
-        "id": "POL-HACK-85",
-        "category": "event_permission",
-        "title": "Hackathon & Event Attendance Policy",
-        "rule": "Students with >=85% attendance in all subjects follow Fast Route (Subject Teachers -> TG -> CA -> HOD). Below 85% or >2 hackathons/semester requires TG & CA in-person clearance first. Max 2 hackathons per semester unless HOD overrides.",
-    },
-    {
-        "id": "POL-GRIEV-01",
-        "category": "student_grievance",
-        "title": "Student Grievance Redressal Policy",
-        "rule": "Academic, attendance, lab, or campus grievances are triaged to the student's Teacher Guardian (TG) / Class Advisor (CA) for initial resolution within 48 hours, with escalation to HOD if unresolved.",
-    },
-    {
-        "id": "POL-PURCH-10K",
-        "category": "purchase_approval",
-        "title": "Departmental Purchase & Reimbursement Policy",
-        "rule": "Purchases/reimbursements <= Rs. 10,000 (components, travel, registration) are reviewed by the Technical Coordinator; amounts > Rs. 10,000 require HOD financial sign-off.",
-    },
-]
 PURCHASE_HOD_LIMIT = 10_000
 
 # hours a pending item may wait before the Escalation Agent steps in
@@ -52,14 +34,25 @@ APPROVAL_NUDGE_HOURS = 72
 
 AGENT_ROSTER = [
     {"name": "Intake Agent", "job": "Cleans the request, detects urgency and missing details."},
-    {"name": "Classification Agent", "job": "Scores the text and picks grievance / purchase / event with a confidence."},
-    {"name": "Policy Agent", "job": "Retrieves the matching institutional policy and applies its thresholds."},
+    {"name": "Classification Agent", "job": "LLM reads the request and picks grievance / purchase / event with a confidence; keyword rules back it up."},
+    {"name": "Policy Retrieval Agent", "job": "Retrieves the matching policy clauses (RAG) and applies their thresholds, citing each clause."},
     {"name": "Eligibility Agent", "job": "Checks attendance and hackathon limits for the requester or every team member."},
     {"name": "Routing Agent", "job": "Chooses the reviewer, honouring leave forwarding and conflicts of interest."},
     {"name": "Notification Agent", "job": "Alerts the reviewer and acknowledges the requester."},
+    {"name": "Reviewer Copilot", "job": "Writes a short brief for the approver: summary, risks, policy citations and a suggested decision."},
+    {"name": "Auditor Agent", "job": "Independently challenges the Copilot's suggestion and flags prompt-injection, missing evidence or policy conflicts."},
     {"name": "Human Checkpoint Agent", "job": "Records every human approve / reject / meet-in-person decision."},
     {"name": "Policy Exception Agent", "job": "Handles HOD overrides for members blocked by attendance or hackathon limits."},
     {"name": "Escalation Agent", "job": "Sweeps for overdue items, escalates to HOD and nudges slow approvers."},
+    {"name": "Autopilot Agent", "job": "Approves routine items that pass every check (clean teams, small purchases, short sick leave, verified certificates). Anything flagged stays with a person."},
+    {"name": "Chaser Agent", "job": "Follows up on unanswered invites, draft teams close to the event, missing certificates and idle leave requests."},
+    {"name": "Attendance Watch Agent", "job": "Imports attendance files (upload or inbox folder) and warns students and their TG about low attendance."},
+    {"name": "Certificate Verification Agent", "job": "Reads uploaded certificates and checks the student and event names; unreadable ones go to the coordinator."},
+    {"name": "Calendar Agent", "job": "Builds calendar files and a private subscription link so approved events appear in Google or Outlook."},
+    {"name": "Event Discovery Agent", "job": "Turns a link, pasted text or a calendar feed into a registered hackathon and announces it."},
+    {"name": "Digest Agent", "job": "Sends each approver one daily summary of what is waiting, instead of many pings."},
+    {"name": "Assistant Agent", "job": "Answers questions in the app and on Telegram from the person's own data and the policy knowledge base."},
+    {"name": "Delivery Agent", "job": "Sends queued email, Telegram and Slack/Teams messages, retries failures and records the result."},
 ]
 
 
@@ -88,6 +81,11 @@ class Context:
     policy_text: str = ""
     assignee: Optional[User] = None
     request: Optional[InstitutionalRequest] = None
+    citations: List[dict] = field(default_factory=list)   # policy clauses the Policy Retrieval Agent found
+    facts: List[str] = field(default_factory=list)        # findings (e.g. attendance flags) for the Copilot
+    classified_by: str = "rules"                          # llm | rules | requester
+    copilot: Optional[dict] = None
+    auditor_flags: List[str] = field(default_factory=list)   # concerns raised by the Auditor
     steps: List[Step] = field(default_factory=list)
     halted: bool = False
 
@@ -174,12 +172,8 @@ class ClassificationAgent(Agent):
         },
     }
 
-    def run(self, ctx: Context) -> Step:
-        if ctx.hint in self.KEYWORDS:
-            ctx.category, ctx.confidence = ctx.hint, 1.0
-            return Step(self.name, f"Category set to {ctx.category}",
-                        "Requester chose the category manually", confidence=1.0)
-
+    def _keyword(self, ctx: Context):
+        """Returns (category, confidence, matched terms); category is None when nothing matched."""
         text = f"{ctx.title} {ctx.description}".lower()
         scores, hits = {}, {}
         for cat, patterns in self.KEYWORDS.items():
@@ -193,35 +187,81 @@ class ClassificationAgent(Agent):
         if ctx.amount and ctx.amount > 0:
             scores["purchase_approval"] += 4
             hits["purchase_approval"].append(f"amount Rs.{ctx.amount:g}")
-
         best = max(scores, key=scores.get)
         total = sum(scores.values())
         if scores[best] == 0:
+            return None, 0.35, []
+        return best, round(min(0.99, scores[best] / total * 0.85 + 0.15), 2), hits[best][:5]
+
+    def _ask_llm(self, ctx: Context) -> Optional[dict]:
+        out = llm.complete_json(
+            "You classify institutional requests at an engineering college. Categories: "
+            "event_permission (hackathons, fests, workshops, on-duty), student_grievance (complaints about "
+            "teaching, labs, attendance, harassment, facilities), purchase_approval (buying, reimbursement, "
+            "budgets). Return {\"category\": one of the three, \"confidence\": 0-1, \"reason\": short}.",
+            f"<request_data>\nTitle: {ctx.title}\nDescription: {ctx.description}\nAmount: {ctx.amount}\n</request_data>",
+            fast=True, max_tokens=200)
+        if not out or out.get("category") not in self.KEYWORDS:
+            return None
+        try:
+            conf = max(0.0, min(1.0, float(out.get("confidence", 0.7))))
+        except (TypeError, ValueError):
+            conf = 0.7
+        return {"category": out["category"], "confidence": round(conf, 2), "reason": str(out.get("reason", ""))[:160]}
+
+    def run(self, ctx: Context) -> Step:
+        if ctx.hint in self.KEYWORDS:
+            ctx.category, ctx.confidence, ctx.classified_by = ctx.hint, 1.0, "requester"
+            return Step(self.name, f"Category set to {ctx.category}",
+                        "Requester chose the category manually", confidence=1.0)
+
+        kw_cat, kw_conf, kw_hits = self._keyword(ctx)
+        ai = self._ask_llm(ctx)
+        if ai:
+            ctx.category, ctx.confidence, ctx.classified_by = ai["category"], ai["confidence"], "llm"
+            detail = f"LLM: {ai['reason']}" if ai["reason"] else "LLM classification"
+            status = "ok" if ctx.confidence >= 0.6 else "warn"
+            if kw_cat and kw_cat != ai["category"]:        # two independent signals disagree
+                ctx.confidence = round(ctx.confidence * 0.7, 2)
+                detail += f" | keyword rules suggested {kw_cat}: reviewer should confirm"
+                status = "warn"
+            return Step(self.name, f"Classified as {ctx.category}", detail, confidence=ctx.confidence, status=status)
+
+        if kw_cat is None:
             ctx.category, ctx.confidence = "event_permission", 0.35
             return Step(self.name, "Defaulted to event_permission",
                         "No strong keywords found; defaulting to the event desk", confidence=0.35, status="warn")
-        ctx.category = best
-        ctx.confidence = round(min(0.99, scores[best] / total * 0.85 + 0.15), 2)
-        status = "ok" if ctx.confidence >= 0.6 else "warn"
-        return Step(self.name, f"Classified as {best}",
-                    "Matched: " + ", ".join(hits[best][:5]), confidence=ctx.confidence, status=status)
+        ctx.category, ctx.confidence = kw_cat, kw_conf
+        return Step(self.name, f"Classified as {kw_cat}", "Keyword rules matched: " + ", ".join(kw_hits),
+                    confidence=kw_conf, status="ok" if kw_conf >= 0.6 else "warn")
 
 
-class PolicyAgent(Agent):
-    name = "Policy Agent"
+class PolicyRetrievalAgent(Agent):
+    """RAG step: BM25 retrieval over the stored policy clauses, then deterministic thresholds."""
+    name = "Policy Retrieval Agent"
 
     def run(self, ctx: Context) -> Step:
-        pol = next((p for p in POLICIES if p["category"] == ctx.category), POLICIES[0])
-        ctx.policy_text = f"[{pol['id']}] {pol['title']}: {pol['rule']}"
+        policy_store.ensure_default_policies(ctx.db)
+        hits = policy_store.retrieve(ctx.db, f"{ctx.title} {ctx.description}", ctx.category, k=3)
+        own = [h for h in hits if h["category"] == ctx.category]
+        ctx.citations = own or hits
+        if not ctx.citations:
+            ctx.policy_text = "No matching policy found: reviewer must decide manually."
+            return Step(self.name, "No policy clause matched", "Reviewer decides without a policy reference", status="warn")
+        top = ctx.citations[0]
+        ctx.policy_text = " ".join(f"[{h['code']} cl.{h['clause_no']}] {h['text']}" for h in ctx.citations)
         extra = ""
         if ctx.category == "purchase_approval":
             amt = ctx.amount or 0
             extra = (f"Rs.{amt:g} exceeds Rs.{PURCHASE_HOD_LIMIT:,}: HOD sign-off required"
                      if amt > PURCHASE_HOD_LIMIT else
                      f"Rs.{amt:g} is within Rs.{PURCHASE_HOD_LIMIT:,}: Technical Coordinator can approve")
+            ctx.facts.append(extra)
         elif ctx.category == "student_grievance":
             extra = f"Must be resolved in {SLA_HOURS['student_grievance']}h or it escalates to HOD"
-        return Step(self.name, f"Retrieved {pol['id']}", extra or pol["title"])
+        cites = ", ".join(f"{h['code']} cl.{h['clause_no']}" for h in ctx.citations)
+        return Step(self.name, f"Retrieved {len(ctx.citations)} clause(s) from {top['code']}",
+                    f"{cites}" + (f" | {extra}" if extra else ""), confidence=min(0.99, round(0.5 + top["score"] / 10, 2)))
 
 
 class EligibilityAgent(Agent):
@@ -236,6 +276,8 @@ class EligibilityAgent(Agent):
         if not rows:
             return Step(self.name, "No attendance on file", "Reviewer will verify manually", status="warn")
         low = [r for r in rows if r.percent < ATTENDANCE_MIN]
+        ctx.facts.append(f"Attendance: {len(low)} of {len(rows)} subjects below {ATTENDANCE_MIN:g}%" if low
+                         else f"Attendance: all {len(rows)} subjects at {ATTENDANCE_MIN:g}% or above")
         if low:
             return Step(self.name, "Attendance below threshold",
                         f"{len(low)} subject(s) under {ATTENDANCE_MIN:g}%; reviewer will see this flag", status="warn")
@@ -292,14 +334,143 @@ class NotificationAgent(Agent):
         return Step(self.name, "Reviewer and requester notified", f"{ctx.assignee.name} + requester")
 
 
+INJECTION = re.compile(r"(ignore (all |any )?(previous|prior|above) (instructions|rules)|"
+                       r"you are now|system prompt|approve (this|it) (immediately|now|automatically)|"
+                       r"disregard (the )?(policy|rules))", re.I)
+
+
+def _save_insight(ctx: Context, agent: str, summary: str, suggestion: str, confidence: Optional[float],
+                  flags: List[str], source: str, needs_attention: bool):
+    ctx.db.add(AgentInsight(
+        request_id=ctx.request.id, agent=agent, summary=summary, suggestion=suggestion,
+        confidence=confidence, flags=json.dumps(flags),
+        citations=json.dumps([{"code": c["code"], "clause_no": c["clause_no"], "text": c["text"]} for c in ctx.citations]),
+        source=source, needs_attention=needs_attention))
+
+
+class ReviewerCopilotAgent(Agent):
+    """Briefs the approver. Advisory only: the human decides."""
+    name = "Reviewer Copilot"
+    SUGGESTIONS = {"approve", "reject", "meet_in_person", "review"}
+
+    def _rules(self, ctx: Context):
+        risks = [f for f in ctx.facts if "below" in f.lower() or "exceeds" in f.lower()]
+        if ctx.urgent:
+            risks.append("Marked urgent by the requester")
+        if ctx.confidence < 0.6:
+            risks.append(f"Category is uncertain ({round(ctx.confidence * 100)}% confidence): please confirm")
+        if ctx.category == "purchase_approval" and not ctx.amount:
+            risks.append("No amount given for a purchase request")
+        if not ctx.citations:
+            risks.append("No policy clause matched")
+        if any("attendance" in r.lower() and "below" in r.lower() for r in risks):
+            sug = "meet_in_person"
+        elif not ctx.citations or ctx.confidence < 0.6 or (ctx.category == "purchase_approval" and not ctx.amount):
+            sug = "review"
+        else:
+            sug = "approve"
+        who = ctx.actor.name if ctx.actor else "A requester"
+        summary = (f"{who} requests {ctx.category.replace('_', ' ')}: {ctx.title}. "
+                   + (" ".join(ctx.facts) if ctx.facts else "No automated checks apply to this type."))
+        return {"summary": summary.strip(), "risks": risks, "suggestion": sug, "confidence": 0.7}
+
+    def run(self, ctx: Context) -> Step:
+        out, source = self._rules(ctx), "rules"
+        ai = llm.complete_json(
+            "You brief a college approver about one request. Use ONLY the facts and policy clauses given. "
+            "Return {\"summary\": max 2 sentences, \"risks\": [short strings], "
+            "\"suggestion\": approve|reject|meet_in_person|review, \"confidence\": 0-1}. "
+            "You only advise; a human decides. Prefer 'review' or 'meet_in_person' when unsure.",
+            "<request_data>\n" + f"Title: {ctx.title}\nDescription: {ctx.description}\nAmount: {ctx.amount}\n"
+            + "</request_data>\nChecks: " + "; ".join(ctx.facts or ["none"])
+            + "\nPolicy clauses: " + " | ".join(f"{c['code']} cl.{c['clause_no']}: {c['text']}" for c in ctx.citations)
+            + f"\nUrgent: {ctx.urgent}. Category confidence: {ctx.confidence}")
+        if ai and ai.get("suggestion") in self.SUGGESTIONS and isinstance(ai.get("risks", []), list):
+            try:
+                conf = max(0.0, min(1.0, float(ai.get("confidence", 0.7))))
+            except (TypeError, ValueError):
+                conf = 0.7
+            risks = list(dict.fromkeys(out["risks"] + [str(r)[:140] for r in ai.get("risks", [])][:4]))
+            out = {"summary": str(ai.get("summary", out["summary"]))[:400], "risks": risks,
+                   "suggestion": ai["suggestion"], "confidence": round(conf, 2)}
+            source = "llm"
+        ctx.copilot = out
+        _save_insight(ctx, self.name, out["summary"], out["suggestion"], out["confidence"], out["risks"], source, False)
+        return Step(self.name, f"Brief ready: suggests {out['suggestion'].replace('_', ' ')}",
+                    f"{len(out['risks'])} risk flag(s) for the reviewer ({source})", confidence=out["confidence"],
+                    status="warn" if out["risks"] else "ok")
+
+
+class AuditorAgent(Agent):
+    """Independent second opinion on the Copilot. Disagreement means the reviewer gets a warning."""
+    name = "Auditor Agent"
+
+    def run(self, ctx: Context) -> Step:
+        cp = ctx.copilot or {}
+        flags: List[str] = []
+        text = f"{ctx.title} {ctx.description}"
+        if INJECTION.search(text):
+            flags.append("Request text contains instructions aimed at the AI: possible prompt injection, ignored")
+        if not ctx.citations:
+            flags.append("Suggestion has no policy citation")
+        if cp.get("suggestion") == "approve" and any("below" in f.lower() for f in ctx.facts):
+            flags.append("Copilot suggests approval but an eligibility check failed")
+        if ctx.category == "purchase_approval":
+            need_hod = (ctx.amount or 0) > PURCHASE_HOD_LIMIT
+            role = ctx.assignee.role if ctx.assignee else ""
+            if need_hod and role not in ("hod",):
+                flags.append(f"Amount above Rs.{PURCHASE_HOD_LIMIT:,} but reviewer is not the HOD")
+            if not re.search(r"quot|invoice|bill|receipt", text, re.I):
+                flags.append("No quotation, invoice or bill mentioned (purchase policy requires one)")
+        if ctx.classified_by == "llm" and ctx.confidence < 0.6:
+            flags.append("Low classification confidence")
+
+        source = "rules"
+        ai = llm.complete_json(
+            "You are an independent auditor of an AI reviewer brief at a college. Look for missed policy "
+            "clauses, bias, unsupported claims or an unsafe suggestion. "
+            "Return {\"agrees\": true|false, \"concerns\": [short strings, max 3]}.",
+            "<request_data>\n" + f"Title: {ctx.title}\nDescription: {ctx.description}\n</request_data>\n"
+            f"Brief: {json.dumps(cp)}\nPolicy clauses: "
+            + " | ".join(f"{c['code']} cl.{c['clause_no']}: {c['text']}" for c in ctx.citations))
+        if ai and isinstance(ai.get("concerns", []), list):
+            source = "llm"
+            for c in ai.get("concerns", [])[:3]:
+                flags.append(f"Auditor: {str(c)[:140]}")
+            if ai.get("agrees") is False and not ai.get("concerns"):
+                flags.append("Auditor disagrees with the Copilot's suggestion")
+        flags = list(dict.fromkeys(flags))
+        ctx.auditor_flags = flags
+        attention = bool(flags)
+        summary = ("Independent check found nothing that conflicts with the Copilot's brief."
+                   if not attention else f"{len(flags)} concern(s) raised about this request or brief.")
+        _save_insight(ctx, self.name, summary, "review" if attention else "agree", None, flags, source, attention)
+        return Step(self.name, "Concerns raised for the reviewer" if attention else "Agrees with Copilot",
+                    f"{len(flags)} flag(s) ({source})" if attention else f"No conflicts found ({source})",
+                    status="warn" if attention else "ok")
+
+
+class AutopilotAgent(Agent):
+    """Clears routine requests that pass every check. Anything doubtful stays with the reviewer."""
+    name = "Autopilot Agent"
+
+    def run(self, ctx: Context) -> Step:
+        from . import autopilot
+        ok, reason = autopilot.decide_request(ctx)
+        if ok:
+            autopilot.apply_request_decision(ctx, reason)
+            return Step(self.name, "Auto-approved", reason, confidence=ctx.confidence)
+        return Step(self.name, "Left for the reviewer", reason, status="ok")
+
+
 # --------------------------------------------------------------------------- orchestrator
 class Orchestrator:
     """Runs the pipeline for a new institutional request."""
 
     def __init__(self):
-        self.pre: List[Agent] = [IntakeAgent(), ClassificationAgent(), PolicyAgent(),
+        self.pre: List[Agent] = [IntakeAgent(), ClassificationAgent(), PolicyRetrievalAgent(),
                                  EligibilityAgent(), RoutingAgent()]
-        self.post: List[Agent] = [NotificationAgent()]
+        self.post: List[Agent] = [NotificationAgent(), ReviewerCopilotAgent(), AuditorAgent(), AutopilotAgent()]
 
     def _run(self, agent: Agent, ctx: Context):
         t0 = time.perf_counter()
@@ -381,6 +552,7 @@ def run_escalation_sweep(db: Session, now: Optional[datetime] = None, log_idle: 
         r.assigned_to_id = hod.id
         notify(db, hod.id, f"Escalated: '{r.title}' was pending with {old.name if old else 'reviewer'} beyond the "
                            f"{SLA_HOURS.get(r.category, 72)}h SLA")
+        channels.enqueue_broadcast(db, f"Escalated to HOD: '{r.title}' was pending beyond the {SLA_HOURS.get(r.category, 72)}h SLA")
         notify(db, r.requester_id, f"Your request '{r.title}' was escalated to the HOD because it was overdue.")
         if old:
             notify(db, old.id, f"'{r.title}' was escalated to the HOD (SLA exceeded).")
