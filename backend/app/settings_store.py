@@ -17,7 +17,7 @@ MODES = ("off", "safe", "full")
 
 # key -> (env name, default, caster, min, max)
 SPEC = {
-    "autopilot": ("AUTOPILOT", "safe", str, None, None),
+    "autopilot": ("AUTOPILOT", "off", str, None, None),
     "purchase_auto_limit": ("PURCHASE_AUTO_LIMIT", "2000", float, 0, 10_000),
     "sick_leave_auto_days": ("SICK_LEAVE_AUTO_DAYS", "2", int, 0, 7),
     "digest_hour_utc": ("DIGEST_HOUR_UTC", "3", int, 0, 23),
@@ -33,7 +33,7 @@ def get(db: Session, key: str):
     except (TypeError, ValueError):
         val = cast(default)
     if key == "autopilot" and val not in MODES:
-        val = "safe"
+        val = "off"
     return val
 
 

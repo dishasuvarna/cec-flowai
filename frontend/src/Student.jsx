@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "./api";
-import { AgentTrace, downloadFile, Empty, Form, Icon, RequestTrace, Status, Track, useAction, useData, SubjectAttendance } from "./ui";
+import { ApprovalTrail, downloadFile, Empty, Form, Icon, Status, Track, useAction, useData, SubjectAttendance } from "./ui";
 
 export default function Student({ me }) {
   const [teams, reloadTeams, error] = useData("/me/teams");
@@ -12,7 +12,6 @@ export default function Student({ me }) {
   const [organizer, setOrganizer] = useState("");
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
-  const [traces, setTraces] = useState({});
   const [warnings, setWarnings] = useState([]);
   const [run, note, busy] = useAction(() => Promise.all([reloadTeams(), reloadInvites()]));
 
@@ -206,13 +205,8 @@ export default function Student({ me }) {
               </table>
             </div>
 
-            {traces[t.id] && <AgentTrace steps={traces[t.id]} />}
 
-            {t.approvals.filter((a) => a.comment || a.status === "meet_in_person").map((a) => (
-              <p key={a.id} className={a.status === "meet_in_person" ? "msg warn" : "msg"}>
-                <strong>{a.stage.toUpperCase()}:</strong> {a.status === "meet_in_person" ? "Meet in person requested. " : ""}{a.comment}
-              </p>
-            ))}
+            <ApprovalTrail team={t} />
 
             {leader && t.status === "draft" && (
               <>
@@ -223,10 +217,8 @@ export default function Student({ me }) {
                 />
                 <div className="actions">
                   <button onClick={() => confirm("Submit for approval? Pending invites will be dropped.") &&
-                    run(async () => {
-                      const v = await api(`/teams/${t.id}/submit`, null, "POST");
-                      setTraces((x) => ({ ...x, [t.id]: v.agent_trace }));
-                    }, "Submitted. The agents have checked eligibility and routed it.")}>
+                    run(() => api(`/teams/${t.id}/submit`, null, "POST"),
+                      "Submitted. Subject teachers will review it first, then TG, CA and HOD.")}>
                     Submit for Approval
                   </button>
                 </div>
@@ -290,7 +282,7 @@ export function StudentRequests() {
       setDescription("");
       setCategory("");
       setAmount("");
-    }, "Submitted. Your request was classified and routed.");
+    }, "Submitted. You can track it below.");
   };
 
   return (
@@ -299,7 +291,7 @@ export function StudentRequests() {
         <div>
           <div className="eyebrow">Requests</div>
           <h1>Grievances, purchases and events</h1>
-          <p>Describe what you need. The agents classify it, apply the right policy and send it to the right reviewer.</p>
+          <p>Send a grievance, purchase or event request. It goes to the right faculty member and you can track it here.</p>
         </div>
       </div>
 
@@ -308,7 +300,6 @@ export function StudentRequests() {
 
       <section className="card">
         <h2>New request</h2>
-        <p className="meta">Leave the category on automatic and the Classification Agent will decide.</p>
         <form onSubmit={submitRequest} style={{ marginTop: 12 }}>
           <div className="grid-2">
             <label>
@@ -318,7 +309,7 @@ export function StudentRequests() {
             <label>
               Category (optional)
               <select value={category} onChange={(e) => setCategory(e.target.value)}>
-                <option value="">Automatic (recommended)</option>
+                <option value="">Choose for me</option>
                 <option value="student_grievance">Student Grievance</option>
                 <option value="purchase_approval">Purchase / Reimbursement Approval</option>
                 <option value="event_permission">Event Permission</option>
@@ -334,10 +325,10 @@ export function StudentRequests() {
             <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Describe your grievance, purchase justification, or event details..." required />
           </label>
           <div className="actions">
-            <button disabled={busy}>{busy ? "Agents are working..." : "Submit request"}</button>
+            <button disabled={busy}>{busy ? "Sending..." : "Submit request"}</button>
           </div>
         </form>
-        {last && <AgentTrace steps={last.agent_trace} title={`Routed to ${last.assigned_to_name}`} />}
+        {last && <p className="msg">Sent to <strong>{last.assigned_to_name}</strong>.</p>}
       </section>
 
       {requests.length === 0 && <section className="card"><Empty icon="inbox">Requests you raise will appear here.</Empty></section>}
@@ -354,11 +345,9 @@ export function StudentRequests() {
             </div>
           </div>
           <p style={{ margin: "6px 0 10px" }}>{r.description}</p>
-          <p className="msg"><strong>Policy applied:</strong> {r.policy_matched}</p>
           {r.decision_comment && (
             <p className="msg warn"><strong>Reviewer comment:</strong> {r.decision_comment}</p>
           )}
-          <RequestTrace id={r.id} />
         </section>
       ))}
     </>

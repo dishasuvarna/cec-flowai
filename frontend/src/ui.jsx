@@ -71,6 +71,50 @@ export function Track({ team }) {
   );
 }
 
+// ---------------------------------------------------------------- approval trail
+const FAST_ORDER = ["subject", "tg", "ca", "hod"];
+const SLOW_ORDER = ["tg", "ca", "subject", "hod"];
+export function ApprovalTrail({ team }) {
+  const order = team.route === "slow" ? SLOW_ORDER : FAST_ORDER;
+  const rows = [...(team.approvals || [])].sort((a, b) => order.indexOf(a.stage) - order.indexOf(b.stage) || a.id - b.id);
+  if (!rows.length) return null;
+  const started = new Set(rows.map((r) => r.stage));
+  const upcoming = team.status === "in_review" ? order.filter((st) => !started.has(st)) : [];
+  return (
+    <div className="table-wrap trail">
+      <table>
+        <thead><tr><th>Stage</th><th>Approver</th><th>Subject / students</th><th>Decision</th><th>Remark</th></tr></thead>
+        <tbody>
+          {rows.map((a) => (
+            <tr key={a.id}>
+              <td><strong>{NAMES[a.stage]}</strong></td>
+              <td>
+                {a.assignee_name || "-"}
+                {a.original_assignee_name && <small>Forwarded from {a.original_assignee_name}</small>}
+              </td>
+              <td>
+                {a.subject_details?.length
+                  ? a.subject_details.map((d) => <small key={d.code} style={{ display: "block", color: "var(--ink-2)" }}>{d.code}{d.name ? ` · ${d.name}` : ""}</small>)
+                  : (a.usns ? a.usns.split(",").join(", ") : "-")}
+              </td>
+              <td>
+                <Status value={a.status} />
+                {a.decided_at && <small>{new Date(a.decided_at).toLocaleString()}</small>}
+              </td>
+              <td>{a.comment || "-"}</td>
+            </tr>
+          ))}
+          {upcoming.map((st) => (
+            <tr key={st} style={{ color: "var(--muted)" }}>
+              <td>{NAMES[st]}</td><td colSpan={4}>Waiting for the earlier stage to finish</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // ---------------------------------------------------------------- icons
 const PATHS = {
   user: <><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" /><circle cx="12" cy="7" r="4" /></>,
@@ -124,98 +168,20 @@ export function timeAgo(iso) {
   return `${Math.floor(secs / 86400)} d ago`;
 }
 
-// ---------------------------------------------------------------- multi-agent trace
-// Accepts live steps ({agent, action, detail, confidence, ms, status}) or audit rows ({agent_name, action, details}).
-export function normalizeStep(x) {
-  if (x.agent) return x;
-  const m = (x.details || "").match(/\s*\[(\d+)% confident\]$/);
-  return {
-    agent: x.agent_name, action: x.action,
-    detail: (x.details || "").replace(/\s*\[\d+% confident\]$/, ""),
-    confidence: m ? Number(m[1]) / 100 : null, ms: null,
-    status: /below|short|No attendance|overdue|Escalated|Nudged|need a meeting/i.test(`${x.action} ${x.details}`) ? "warn" : "ok",
-  };
-}
-
-export function AgentTrace({ steps, title = "What the agents did" }) {
-  if (!steps?.length) return null;
-  return (
-    <div className="trace-card">
-      <h3><Icon name="cpu" size={15} /> {title}</h3>
-      <ol className="trace">
-        {steps.map(normalizeStep).map((s, i) => (
-          <li key={i} className={s.status}>
-            <span className="node"><Icon name={s.status === "ok" ? "tick" : "alert"} size={12} /></span>
-            <div>
-              <div className="head">
-                <span className="agent-chip">{s.agent}</span>
-                <b>{s.action}</b>
-                {s.confidence != null && (
-                  <span className="conf">
-                    <span className="meter"><i style={{ width: `${Math.round(s.confidence * 100)}%` }} /></span>
-                    {Math.round(s.confidence * 100)}%
-                  </span>
-                )}
-                {s.ms != null && <span className="ms">{s.ms} ms</span>}
-              </div>
-              {s.detail && <div className="detail">{s.detail}</div>}
-            </div>
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
-}
-
-// lazily loads the saved audit trail of one request
-export function RequestTrace({ id }) {
-  const [steps, setSteps] = useState(null);
-  return (
-    <details onToggle={(e) => { if (e.target.open && !steps) api(`/requests/${id}/trace`).then(setSteps, () => setSteps([])); }}>
-      <summary>View agent trail</summary>
-      {steps && <AgentTrace steps={steps} title="Agent trail" />}
-    </details>
-  );
-}
-
-
-// AI brief for the reviewer: Copilot summary + suggestion, Auditor second opinion, cited policy clauses.
-export function ReviewerBrief({ id }) {
-  const [items, setItems] = useState(null);
-  useEffect(() => { api(`/requests/${id}/insights`).then(setItems, () => setItems([])); }, [id]);
-  if (!items || items.length === 0) return null;
-  const cop = items.find((i) => i.agent === "Reviewer Copilot");
-  const aud = items.find((i) => i.agent === "Auditor Agent");
-  return (
-    <div className={`brief ${aud?.needs_attention ? "attention" : ""}`}>
-      <div className="brief-head"><Icon name="cpu" size={15} /> AI brief <span className="meta">advisory only, you decide</span></div>
-      {cop && (
-        <p><strong>Copilot suggests: {cop.suggestion.replaceAll("_", " ")}.</strong> {cop.summary}
-          {cop.source === "llm" && <span className="tag">LLM</span>}</p>
-      )}
-      {[...(cop?.flags || []), ...(aud?.flags || [])].length > 0 && (
-        <ul className="brief-flags">
-          {(cop?.flags || []).map((f, i) => <li key={`c${i}`}>{f}</li>)}
-          {(aud?.flags || []).map((f, i) => <li key={`a${i}`} className="auditor"><b>Auditor:</b> {f}</li>)}
-        </ul>
-      )}
-      {aud && !aud.needs_attention && <p className="meta">Auditor agrees: no conflicts found.</p>}
-      {cop?.citations?.length > 0 && (
-        <details><summary>Policy clauses used ({cop.citations.length})</summary>
-          {cop.citations.map((c, i) => <p key={i} className="meta"><strong>{c.code} cl.{c.clause_no}</strong>: {c.text}</p>)}
-        </details>
-      )}
-    </div>
-  );
-}
-
-
 // Raw per-subject attendance as small chips. No minimum, average or pass/fail colouring.
-export function SubjectAttendance({ items }) {
+export function SubjectAttendance({ items, highlight = [] }) {
   if (!items || items.length === 0) return <span className="meta">No attendance uploaded</span>;
   return (
     <div className="att-chips">
-      {items.map((a) => <span key={a.code} className="chip" title={a.name || a.code}>{a.code} <strong>{a.percent}%</strong></span>)}
+      {items.map((a) => {
+        const hl = highlight.includes(a.code);
+        const low = a.percent < 85;
+        return (
+          <span key={a.code} className={`chip${hl ? " hl" : ""}${low ? " low" : ""}`} title={`${a.name || a.code}${a.faculty ? " · " + a.faculty : ""}`}>
+            {a.code} <strong>{a.percent}%</strong>
+          </span>
+        );
+      })}
     </div>
   );
 }

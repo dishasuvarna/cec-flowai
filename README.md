@@ -30,6 +30,11 @@ npm run dev
 ```
 App: http://localhost:5173
 
+## Demo logins on the sign-in page
+One-click **Demo accounts** panel: students 4CB24CS028/071/129/130, their CAs, TGs, every subject teacher of Sec 5A/5B/5C, HOD and Technical Coordinator. Edit `frontend/src/demoAccounts.js` to change it; set `VITE_DEMO_LOGINS=false` to hide it.
+
+Every approval waits for the named person (`python seed.py` turns automatic approval off). Order: subject teachers, then TG, then CA, then HOD. A rejection needs a written reason that the student sees. Teachers see a red count on **Approvals** when something is waiting for them.
+
 ## Seeded logins (password `password123`)
 | Who | Login |
 |---|---|

@@ -109,6 +109,23 @@ def get_team(db: Session, team_id: int) -> Team:
     return t
 
 
+def _approval_view(db: Session, a: Approval) -> dict:
+    """One row of the approval trail: who is (or was) responsible, for which subjects, and the outcome."""
+    who = db.get(User, a.assignee_id)
+    orig = db.get(User, a.original_assignee_id) if a.original_assignee_id else None
+    details = []
+    for code in [c.strip() for c in (a.subjects or "").split(",") if c.strip()]:
+        sub = db.query(Subject).filter(Subject.code == code).first()
+        details.append({"code": code, "name": sub.name if sub else ""})
+    return {"id": a.id, "stage": a.stage, "assignee_id": a.assignee_id,
+            "assignee_name": who.name if who else None,
+            "original_assignee_name": orig.name if orig and orig.id != a.assignee_id else None,
+            "status": a.status, "subjects": a.subjects, "subject_details": details,
+            "usns": a.usns, "comment": a.comment,
+            "decided_at": a.decided_at.isoformat() + "Z" if a.decided_at else None,
+            "auto": (a.comment or "").startswith("[Autopilot]")}
+
+
 def team_view(db: Session, t: Team) -> dict:
     h = db.get(Hackathon, t.hackathon_id)
     members = []
@@ -121,9 +138,7 @@ def team_view(db: Session, t: Team) -> dict:
                         "name": u.name if u else None, "email": u.email if u else None,
                         "phone": u.phone if u else None,
                         "attendance": att_list})
-    approvals = [{"id": a.id, "stage": a.stage, "assignee_id": a.assignee_id, "status": a.status,
-                  "subjects": a.subjects, "usns": a.usns, "comment": a.comment}
-                 for a in db.query(Approval).filter(Approval.team_id == t.id).order_by(Approval.id)]
+    approvals = [_approval_view(db, a) for a in db.query(Approval).filter(Approval.team_id == t.id).order_by(Approval.id)]
     return {"id": t.id, "name": t.name, "status": t.status, "route": t.route,
             "stage": wf.current_stage(t) if t.status == "in_review" and t.route else None,
             "leader_usn": t.leader_usn, "hackathon": h.name, "hackathon_id": h.id,
@@ -174,9 +189,10 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
 
 
 @app.get("/me")
-def me(u: User = Depends(current_user)):
+def me(u: User = Depends(current_user), db: Session = Depends(get_db)):
     return {"id": u.id, "usn": u.usn, "vtu_id": u.vtu_id, "name": u.name, "email": u.email,
-            "phone": u.phone, "role": u.role, "on_leave": u.on_leave}
+            "phone": u.phone, "role": u.role, "on_leave": u.on_leave,
+            "autopilot": autopilot.mode(db)}
 
 
 class ProfileIn(BaseModel):
@@ -554,9 +570,25 @@ def submit(team_id: int, u: User = Depends(current_user), db: Session = Depends(
     return view
 
 
+def can_view_team(db: Session, u: User, t: Team) -> bool:
+    """Members, the people asked to approve, the mentors of members, HOD and coordinator."""
+    if u.role in ("hod", "coordinator"):
+        return True
+    if u.role == "student":
+        return db.query(TeamMember).filter(TeamMember.team_id == t.id, TeamMember.usn == u.usn).count() > 0
+    if db.query(Approval).filter(Approval.team_id == t.id,
+                                 (Approval.assignee_id == u.id) | (Approval.original_assignee_id == u.id)).count():
+        return True
+    usns = [m.usn for m in db.query(TeamMember).filter(TeamMember.team_id == t.id)]
+    return db.query(User).filter(User.usn.in_(usns), (User.tg_id == u.id) | (User.ca_id == u.id)).count() > 0
+
+
 @app.get("/teams/{team_id}")
 def get_team_view(team_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
-    return team_view(db, get_team(db, team_id))
+    t = get_team(db, team_id)
+    if not can_view_team(db, u, t):
+        raise HTTPException(403, "You are not part of this request")
+    return team_view(db, t)
 
 
 @app.get("/me/teams")
@@ -569,6 +601,8 @@ def my_teams(u: User = Depends(require("student")), db: Session = Depends(get_db
 @app.get("/teams/{team_id}/letter")
 def letter(team_id: int, u: User = Depends(current_user), db: Session = Depends(get_db)):
     t = get_team(db, team_id)
+    if not can_view_team(db, u, t):
+        raise HTTPException(403, "You are not part of this request")
     if not t.letter_path:
         raise HTTPException(404, "Letter not generated yet")
     return FileResponse(t.letter_path, media_type="application/pdf", filename=f"{t.name}-letter.pdf")
@@ -589,6 +623,22 @@ def pending(u: User = Depends(current_user), db: Session = Depends(get_db)):
     return out
 
 
+@app.get("/approvals/history")
+def approval_history(u: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Hackathon requests this person already handled (or that Autopilot cleared on their behalf)."""
+    rows = (db.query(Approval).filter((Approval.assignee_id == u.id) | (Approval.original_assignee_id == u.id),
+                                      Approval.status.notin_(["pending", "meet_in_person"]))
+            .order_by(Approval.id.desc()).limit(50).all())
+    out = []
+    for a in rows:
+        t = db.get(Team, a.team_id)
+        out.append({"approval_id": a.id, "stage": a.stage, "status": a.status, "subjects": a.subjects,
+                    "usns": a.usns, "comment": a.comment, "auto": (a.comment or "").startswith("[Autopilot]"),
+                    "decided_at": a.decided_at.isoformat() + "Z" if a.decided_at else None,
+                    "team": team_view(db, t)})
+    return out
+
+
 @app.post("/approvals/{approval_id}/decide")
 def decide(approval_id: int, body: DecisionIn, u: User = Depends(current_user),
            db: Session = Depends(get_db)):
@@ -601,6 +651,8 @@ def decide(approval_id: int, body: DecisionIn, u: User = Depends(current_user),
         raise HTTPException(409, f"Already {a.status}")
     if body.decision not in ("approve", "reject", "meet_in_person"):
         raise HTTPException(400, "decision must be approve, reject or meet_in_person")
+    if body.decision == "reject" and not (body.comment or "").strip():
+        raise HTTPException(400, "Please write the reason for rejecting, the student will see it")
     if body.decision == "meet_in_person" and a.stage not in ("hod", "tg", "ca"):
         raise HTTPException(400, "Only HOD, TG or CA can ask for an in-person meeting")
     t = db.get(Team, a.team_id)
@@ -845,6 +897,10 @@ def decide_institutional_request(req_id: int, body: RequestDecisionIn,
         raise HTTPException(403, "This request is not assigned to you")
     if body.decision not in ("approve", "reject", "meet_in_person"):
         raise HTTPException(400, "decision must be approve, reject or meet_in_person")
+    if r.status in ("approved", "rejected"):
+        raise HTTPException(409, f"Already {r.status}")
+    if body.decision == "reject" and not (body.comment or "").strip():
+        raise HTTPException(400, "Please write the reason for rejecting, the student will see it")
     r.status = {"approve": "approved", "reject": "rejected", "meet_in_person": "meet_in_person"}[body.decision]
     r.decision_comment = body.comment
     r.decided_at = datetime.utcnow()

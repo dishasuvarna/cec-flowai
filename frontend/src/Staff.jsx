@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { api } from "./api";
-import { downloadFile, Empty, Icon, RequestTrace, ReviewerBrief, Status, SubjectAttendance, Track, useAction, useData } from "./ui";
+import { ApprovalTrail, downloadFile, Empty, Icon, Status, SubjectAttendance, Track, useAction, useData } from "./ui";
+
+const fmtD = (d) => new Date(d).toLocaleDateString("en-GB");
 
 function Request({ item, role, run }) {
   const { team, stage } = item;
@@ -16,7 +18,8 @@ function Request({ item, role, run }) {
         <div>
           <h2>{team.name} <Status value={item.status === "pending" ? team.status : item.status} /></h2>
           <p className="meta">
-            {team.hackathon} · <strong>{team.start_date}</strong> to <strong>{team.end_date}</strong>
+            {team.hackathon}{team.organizer ? ` · ${team.organizer}` : ""} · <strong>{team.start_date}</strong> to <strong>{team.end_date}</strong>
+            {" · "}{team.members.filter((m) => m.status === "accepted").length} student(s)
             {item.subjects && <> · Subjects: <strong>{item.subjects}</strong></>}
             {item.forwarded && <> · <strong>Forwarded (on leave)</strong></>}
           </p>
@@ -64,7 +67,7 @@ function Request({ item, role, run }) {
                 <td><strong>{m.name || m.usn}</strong></td>
                 <td>{m.usn}</td>
                 <td>{m.phone || "-"}<small>{m.email || ""}</small></td>
-                <td><SubjectAttendance items={m.attendance} /></td>
+                <td><SubjectAttendance items={m.attendance} highlight={item.subjects ? item.subjects.split(",").map((x) => x.trim()) : []} /></td>
                 <td>
                   <Status value={m.status} />
                   {role === "hod" && m.status === "rejected" && (
@@ -81,9 +84,12 @@ function Request({ item, role, run }) {
         </table>
       </div>
 
+      <h3 style={{ margin: "16px 0 6px", fontSize: 13 }}>Approval trail</h3>
+      <ApprovalTrail team={team} />
+
       <label>
         Comment / Remarks
-        <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Optional remark for student & approval trail" />
+        <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Remark for the student (required when rejecting)" />
       </label>
       <div className="actions">
         <button onClick={() => decide("approve")}>Approve</button>
@@ -116,14 +122,11 @@ function InstitutionalRequestCard({ req, run }) {
         </div>
       </div>
       <p style={{ margin: "6px 0 10px" }}>{req.description}</p>
-      <p className="msg"><strong>Policy matched:</strong> {req.policy_matched}</p>
-      <ReviewerBrief id={req.id} />
-      <RequestTrace id={req.id} />
       {req.status === "pending" || req.status === "meet_in_person" ? (
         <>
           <label>
             Decision Comment
-            <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Optional comment for requester & audit log" />
+            <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comment for the student (required when rejecting)" />
           </label>
           <div className="actions">
             <button onClick={() => decide("approve")}>Approve</button>
@@ -138,11 +141,51 @@ function InstitutionalRequestCard({ req, run }) {
   );
 }
 
+function HistoryCard({ h }) {
+  const [open, setOpen] = useState(false);
+  const t = h.team;
+  return (
+    <section className="card">
+      <div className="card-head">
+        <div>
+          <h2>{t.name} <Status value={h.status} /></h2>
+          <p className="meta">
+            {t.hackathon}{t.organizer ? ` · ${t.organizer}` : ""} · <strong>{t.start_date}</strong> to <strong>{t.end_date}</strong>
+            {" · "}{h.stage.toUpperCase()} stage{h.subjects ? <> · Subjects: <strong>{h.subjects}</strong></> : null}
+          </p>
+        </div>
+        <button className="plain sm" onClick={() => setOpen(!open)}>{open ? "Hide details" : "Students & attendance"}</button>
+      </div>
+      {open && (
+        <>
+          <div className="table-wrap">
+            <table>
+              <thead><tr><th>Student</th><th>USN</th><th>Attendance by subject</th><th>Status</th></tr></thead>
+              <tbody>
+                {t.members.map((m) => (
+                  <tr key={m.usn}>
+                    <td><strong>{m.name || m.usn}</strong></td>
+                    <td>{m.usn}</td>
+                    <td><SubjectAttendance items={m.attendance} highlight={h.subjects ? h.subjects.split(",").map((x) => x.trim()) : []} /></td>
+                    <td><Status value={m.status} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <ApprovalTrail team={t} />
+        </>
+      )}
+    </section>
+  );
+}
+
 export function Approver({ me }) {
   const [items, reload, error] = useData("/approvals/pending");
   const [instReqs, reloadReqs] = useData("/requests");
   const [staff] = useData("/staff");
-  const [run, note] = useAction(() => Promise.all([reload(), reloadReqs()]));
+  const [history, reloadHistory] = useData("/approvals/history");
+  const [run, note] = useAction(() => Promise.all([reload(), reloadReqs(), reloadHistory()]));
   const [away, setAway] = useState(me.on_leave);
   const [subId, setSubId] = useState("");
   const pendingInst = instReqs.filter((r) => ["pending", "meet_in_person"].includes(r.status));
@@ -188,6 +231,13 @@ export function Approver({ me }) {
       )}
       {items.map((i) => <Request key={i.approval_id} item={i} role={me.role} run={run} />)}
       {pendingInst.map((r) => <InstitutionalRequestCard key={`req-${r.id}`} req={r} run={run} />)}
+
+      {history.length > 0 && (
+        <>
+          <h2 style={{ margin: "26px 0 10px", fontSize: 16 }}>Already decided ({history.length})</h2>
+          {history.map((h) => <HistoryCard key={h.approval_id} h={h} />)}
+        </>
+      )}
     </>
   );
 }
@@ -201,7 +251,7 @@ export function Attendance() {
         <div>
           <div className="eyebrow">Work</div>
           <h1>Attendance upload</h1>
-          <p>Upload subject-wise attendance so the Eligibility Agent can check every request.</p>
+          <p>Upload subject-wise attendance so every hackathon request is checked against it.</p>
         </div>
       </div>
       <section className="card">
@@ -428,118 +478,6 @@ export function CoordinatorRequests() {
     </>
   );
 }
-
-function PolicyUpload({ onDone }) {
-  const [f, setF] = useState({ code: "", title: "", category: "purchase_approval", text: "" });
-  const [file, setFile] = useState(null);
-  const [run, note, busy] = useAction(onDone);
-  const submit = () => {
-    const fd = new FormData();
-    Object.entries(f).forEach(([k, v]) => fd.append(k, v));
-    if (file) fd.append("file", file);
-    run(() => api("/admin/policies", fd), "Policy published. The Policy Retrieval Agent will use it from now on");
-  };
-  return (
-    <details>
-      <summary>Add or update a policy</summary>
-      <p className="meta">Paste the text or upload a PDF/text file. Using an existing Policy ID publishes the next version.</p>
-      <div className="grid-2">
-        <label>Policy ID<input value={f.code} onChange={(e) => setF({ ...f, code: e.target.value })} placeholder="POL-LAB-01" /></label>
-        <label>Title<input value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} placeholder="Lab Equipment Policy" /></label>
-      </div>
-      <label>Category
-        <select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}>
-          <option value="purchase_approval">Purchase approval</option>
-          <option value="student_grievance">Student grievance</option>
-          <option value="event_permission">Event permission</option>
-        </select>
-      </label>
-      <label>Policy text (numbered clauses work best)
-        <textarea rows={4} value={f.text} onChange={(e) => setF({ ...f, text: e.target.value })} />
-      </label>
-      <label>or upload a file<input type="file" accept=".pdf,.txt,.md" onChange={(e) => setFile(e.target.files[0])} /></label>
-      <div className="actions"><button disabled={busy || !f.code || !f.title} onClick={submit}>Publish policy</button></div>
-      {note}
-    </details>
-  );
-}
-
-export function AuditAndPolicies({ me }) {
-  const [logs, reloadLogs] = useData("/audit-logs");
-  const [policies, reloadPolicies] = useData("/policies");
-  return (
-    <>
-      <div className="page-head">
-        <div>
-          <div className="eyebrow">Governance</div>
-          <h1>Audit and policies</h1>
-          <p>The rules the agents apply, and a record of everything they and you have done.</p>
-        </div>
-        <button className="plain sm" onClick={reloadLogs}><Icon name="refresh" size={14} /> Refresh</button>
-      </div>
-
-      <section className="card">
-        <h2>Active policies</h2>
-        {me?.role === "hod" && <PolicyUpload onDone={reloadPolicies} />}
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Policy ID</th>
-                <th>Category</th>
-                <th>Rule Summary</th>
-              </tr>
-            </thead>
-            <tbody>
-              {policies.map((p) => (
-                <tr key={p.id}>
-                  <td><strong>{p.id}</strong><div className="meta">v{p.version} · {p.clauses?.length || 0} clauses</div></td>
-                  <td><Status value={p.category} /></td>
-                  <td><strong>{p.title}:</strong> {p.rule}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section className="card">
-        <h2>Audit trail ({logs.length})</h2>
-        {logs.length === 0 ? (
-          <p className="meta">No audit events recorded yet.</p>
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Agent</th>
-                  <th>Actor</th>
-                  <th>Action</th>
-                  <th>Details</th>
-                </tr>
-              </thead>
-              <tbody>
-                {logs.map((l) => (
-                  <tr key={l.id}>
-                    <td style={{ whiteSpace: "nowrap" }}>{new Date(l.created_at + "Z").toLocaleString()}</td>
-                    <td><span className="agent-chip">{l.agent_name}</span></td>
-                    <td><strong>{l.actor_name}</strong></td>
-                    <td>{l.action}</td>
-                    <td>{l.details}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-    </>
-  );
-}
-
-
-const fmtD = (d) => new Date(d).toLocaleDateString("en-GB");
 
 export function LeaveRequests({ me }) {
   const [leaves, reload, error] = useData("/leaves");

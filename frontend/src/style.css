@@ -367,3 +367,30 @@ label.inline { display: inline-flex; align-items: center; gap: 6px; font-size: 1
 .att-cell span { color: var(--muted); }
 .att-cell.low { border-color: var(--bad); color: var(--bad); }
 .att-cell.low span { color: var(--bad); }
+
+/* ------------------------------------------------------------ demo logins */
+.login-card:has(.demo-box) { max-width: 460px; }
+.demo-box { margin-top: 22px; padding-top: 18px; border-top: 1px dashed var(--line); }
+.demo-head { font-weight: 600; font-size: 13px; margin-bottom: 10px; }
+.demo-head small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+.demo-group { margin-bottom: 12px; }
+.demo-title { cursor: pointer; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 6px; }
+.demo-list { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.demo-chip { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 1px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; box-shadow: none; font-weight: 400; }
+.demo-chip:hover:not(:disabled) { background: var(--brand-soft); border-color: var(--ink-2); }
+.demo-chip strong { font-size: 12.5px; font-weight: 600; }
+.demo-chip small { color: var(--muted); font-size: 11px; }
+@media (max-width: 480px) { .demo-list { grid-template-columns: 1fr; } }
+
+.demo-box { max-height: 52vh; overflow-y: auto; }
+
+.chip.hl { background: var(--info-bg); color: var(--info); outline: 1px solid var(--info); }
+.chip.low { background: var(--bad-bg); color: var(--bad); }
+.trail { margin: 12px 0; }
+.trail td small { display: block; color: var(--muted); }
+
+.sb-mode { margin: 0 12px 10px; padding: 6px 10px; border-radius: 8px; font-size: 11.5px; font-weight: 500; }
+.sb-mode.manual { background: var(--ok-bg); color: var(--ok); }
+.sb-mode.auto { background: var(--bad-bg); color: var(--bad); }
+
+.count-badge { margin-left: auto; background: #dc2626; color: #fff; font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 7px; }

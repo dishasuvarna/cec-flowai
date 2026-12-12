@@ -262,7 +262,7 @@ def run(db):
         db.flush()
         return u
 
-    hod = user(name="HoD (CSE)", email="hod@canaraengineering.in", role="hod", phone="9400000001",
+    hod = user(name="Dr. Rajgopal K T (HoD)", email="hod@canaraengineering.in", role="hod", phone="9400000001",
                vtu_id="HODCSE001", aadhaar="900000000001")
     user(name="Dept. Technical Coordinator (CSE)", email="coord@canaraengineering.in",
          role="coordinator", phone="9400000002", vtu_id="COORDCSE01", aadhaar="900000000002")
@@ -329,6 +329,12 @@ if __name__ == "__main__":
     Base.metadata.create_all(engine)
     with SessionLocal() as db:
         run(db)
+        # Demo: nothing may show "approved" until a person approves it, whatever AUTOPILOT says in .env.
+        # The HOD can still switch Autopilot on later in Agent center.
+        from app import settings_store
+        settings_store.set_value(db, "autopilot", "off")
+        db.commit()
+    print("Autopilot: OFF (every approval waits for the named person)")
     print("Seeded 571 CSE students, 31 faculty, 70 section-subjects, and real attendance.")
     print("Excel written to", write_excel())
     print("Logins (password123): hod@canaraengineering.in, coord@canaraengineering.in,")

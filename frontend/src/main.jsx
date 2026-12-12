@@ -3,9 +3,9 @@ import { createRoot } from "react-dom/client";
 import { api, token } from "./api";
 import { Avatar, Empty, Icon, useAction, useData } from "./ui";
 import Student, { StudentLeave, StudentRequests } from "./Student";
-import { Approver, Attendance, AuditAndPolicies, CoordinatorRequests, LeaveRequests, Mentees, SubjectAttendanceView, Tracking } from "./Staff";
-import AgentCenter from "./Agents";
+import { Approver, Attendance, CoordinatorRequests, LeaveRequests, Mentees, SubjectAttendanceView, Tracking } from "./Staff";
 import Profile, { ROLE_LABELS } from "./Profile";
+import { DEMO_GROUPS, DEMO_PASSWORD } from "./demoAccounts";
 import "./style.css";
 
 function Alerts() {
@@ -16,7 +16,7 @@ function Alerts() {
         <div>
           <div className="eyebrow">Inbox</div>
           <h1>Notifications</h1>
-          <p>Approvals, date changes, agent routing and certificates</p>
+          <p>Approvals, date changes and certificates</p>
         </div>
         <button className="plain sm" onClick={reload}><Icon name="refresh" size={14} /> Refresh</button>
       </div>
@@ -35,6 +35,8 @@ function Alerts() {
   );
 }
 
+const DEMO_ON = import.meta.env.VITE_DEMO_LOGINS !== "false";
+
 function Login({ onDone }) {
   const [mode, setMode] = useState("student"); // student | faculty
   const [run, note, busy] = useAction();
@@ -49,6 +51,10 @@ function Login({ onDone }) {
     });
   };
   const pick = (m) => { setMode(m); setLoginId(""); setAadhaar(""); };
+  const demoLogin = (id) => run(async () => {
+    token.set((await api("/auth/login", { login: id, password: DEMO_PASSWORD })).token);
+    await onDone();
+  });
 
   return (
     <div className="login-wrap">
@@ -83,6 +89,23 @@ function Login({ onDone }) {
           </div>
         </form>
         {note}
+        {DEMO_ON && (
+          <section className="demo-box" aria-label="Demo accounts">
+            <div className="demo-head">Demo accounts <small>one-click sign in</small></div>
+            {DEMO_GROUPS.map((g) => (
+              <details className="demo-group" key={g.title} open={g.items.length <= 4}>
+                <summary className="demo-title">{g.title}</summary>
+                <div className="demo-list">
+                  {g.items.map((d) => (
+                    <button type="button" className="demo-chip" key={g.title + d.id} disabled={busy} onClick={() => demoLogin(d.id)}>
+                      <strong>{d.name}</strong><small>{d.tag}</small>
+                    </button>
+                  ))}
+                </div>
+              </details>
+            ))}
+          </section>
+        )}
         <p className="login-foot">Department of Computer Science and Engineering</p>
       </main>
     </div>
@@ -92,31 +115,13 @@ function Login({ onDone }) {
 // [label, icon, element]; section headings are plain strings
 function buildTabs(me) {
   const approver = [["Approvals", "check", <Approver me={me} />], ["My students", "users", <Mentees />], ["Subject attendance", "file", <SubjectAttendanceView />], ["Leave requests", "inbox", <LeaveRequests me={me} />]];
-  const audit = ["Audit and policies", "shield", <AuditAndPolicies me={me} />];
-  const agents = ["Agent center", "cpu", <AgentCenter me={me} />];
   const byRole = {
-    student: [
-      "Work",
-      ["Hackathons", "flag", <Student me={me} />],
-      ["Requests", "inbox", <StudentRequests />],
-      ["Leave", "user", <StudentLeave />],
-      "Automation", agents,
-    ],
-    teacher: ["Work", ...approver, "Automation", agents, audit],
-    tg: ["Work", ...approver, "Automation", agents, audit],
-    ca: ["Work", ...approver, "Automation", agents, audit],
-    hod: [
-      "Work", ...approver,
-      ["Approved teams", "flag", <Tracking role="hod" />],
-      ["Attendance upload", "upload", <Attendance />],
-      "Automation", agents, audit,
-    ],
-    coordinator: [
-      "Work",
-      ["Approved teams", "flag", <Tracking role="coordinator" />],
-      ["Requests", "inbox", <CoordinatorRequests />],
-      "Automation", agents, audit,
-    ],
+    student: ["Work", ["Hackathons", "flag", <Student me={me} />], ["Requests", "inbox", <StudentRequests />], ["Leave", "user", <StudentLeave />]],
+    teacher: ["Work", ...approver],
+    tg: ["Work", ...approver],
+    ca: ["Work", ...approver],
+    hod: ["Work", ...approver, ["Approved teams", "flag", <Tracking role="hod" />], ["Attendance upload", "upload", <Attendance />]],
+    coordinator: ["Work", ["Approved teams", "flag", <Tracking role="coordinator" />], ["Requests", "inbox", <CoordinatorRequests />]],
   };
   return [...byRole[me.role], "Account", ["Notifications", "bell", <Alerts />], ["Profile", "user", <Profile />]];
 }
@@ -124,8 +129,18 @@ function buildTabs(me) {
 function App() {
   const [me, setMe] = useState(null);
   const [active, setActive] = useState(null);
+  const [waiting, setWaiting] = useState(0);
   const load = () => api("/me").then(setMe);
   useEffect(() => { if (token.get()) load().catch(() => {}); }, []);
+  const staff = me && ["teacher", "tg", "ca", "hod"].includes(me.role);
+  useEffect(() => {
+    if (!staff) return undefined;
+    const count = () => Promise.all([api("/approvals/pending"), api("/requests")])
+      .then(([a, r]) => setWaiting(a.length + r.filter((x) => ["pending", "meet_in_person"].includes(x.status)).length), () => {});
+    count();
+    const t = setInterval(count, 10000);
+    return () => clearInterval(t);
+  }, [staff]);
   if (!me) return <Login onDone={load} />;
 
   const items = buildTabs(me);
@@ -148,6 +163,7 @@ function App() {
             : (
               <button key={it[0]} aria-current={it[0] === current[0]} onClick={() => setActive(it[0])}>
                 <Icon name={it[1]} /> {it[0]}
+                {it[0] === "Approvals" && waiting > 0 && <span className="count-badge">{waiting}</span>}
               </button>
             ))}
         </nav>
