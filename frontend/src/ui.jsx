@@ -43,8 +43,10 @@ export const Status = ({ value }) => (
 );
 
 export async function downloadFile(path, filename) {
-  const url = URL.createObjectURL(await api(path));
-  Object.assign(document.createElement("a"), { href: url, download: filename }).click();
+  const blob = await api(path);
+  const url = URL.createObjectURL(blob);
+  const ext = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp" }[blob.type];
+  Object.assign(document.createElement("a"), { href: url, download: ext ? filename.replace(/\.pdf$/i, ext) : filename }).click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 

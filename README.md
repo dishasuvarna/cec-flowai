@@ -85,6 +85,8 @@ Event permissions, student grievances and purchase approvals run through one pip
 
 **Enable the LLM agents:** set `LLM_API_KEY` in `backend/.env` (Groq free tier by default, see `.env.example`), or `ANTHROPIC_API_KEY` with `LLM_PROVIDER=anthropic`.
 
+**Brochure reading (PDF or image):** `POST /hackathons/preview-pdf` and `/hackathons/from-pdf` accept a PDF, PNG, JPG or WEBP (max 15 MB). Text PDFs are read directly; scanned PDFs and pictures go through OCR, which needs the Tesseract program on the server (`apt install tesseract-ocr`, or `brew install tesseract`). Name, organizer and event dates are read by rules, and checked by the LLM if a key is set. Anything that cannot be found comes back empty with a warning, so the student types it in instead of a wrong value being saved.
+
 **Policy knowledge base (RAG):** policies are stored as clauses in `policy_clauses`. HOD uploads text or a PDF at `POST /admin/policies` (same code again = new version, old clauses kept inactive). `GET /policies/search?q=...` shows what the retrieval agent would find.
 
 Endpoints: `GET /agents`, `POST /agents/sweep`, `GET /requests/{id}/trace`, `GET /requests/{id}/insights` (reviewer, HOD, coordinator only; students never see the AI brief), `GET /policies`, `GET /policies/search`, `POST /admin/policies`.

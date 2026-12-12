@@ -13,11 +13,13 @@ export default function Student({ me }) {
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
   const [traces, setTraces] = useState({});
+  const [warnings, setWarnings] = useState([]);
   const [run, note, busy] = useAction(() => Promise.all([reloadTeams(), reloadInvites()]));
 
   const onPickPdf = (file) => {
     if (!file) return;
     setPdfFile(file);
+    setWarnings([]);
     const body = new FormData();
     body.append("file", file);
     run(async () => {
@@ -26,7 +28,8 @@ export default function Student({ me }) {
       setOrganizer(meta.organizer || "");
       setStartDate(meta.start_date || "");
       setEndDate(meta.end_date || meta.start_date || "");
-    }, "Details extracted from PDF — review and create your team");
+      setWarnings(meta.warnings || []);
+    }, "Details read from the file — please check them against the brochure before creating the team");
   };
 
   const createTeamFromPdf = (e) => {
@@ -48,6 +51,7 @@ export default function Student({ me }) {
       setOrganizer("");
       setStartDate("");
       setEndDate("");
+      setWarnings([]);
     }, "Team created! Now invite your teammates by USN.");
   };
 
@@ -89,22 +93,23 @@ export default function Student({ me }) {
           <div className="card-head">
             <div>
               <h2>New Hackathon Permission Request</h2>
-              <p className="meta">Upload the hackathon brochure or invitation PDF to auto-fill event details</p>
+              <p className="meta">Upload the hackathon brochure or invitation (PDF, or a photo / screenshot of the poster) to auto-fill event details</p>
             </div>
           </div>
 
           <div className="pdf-drop">
-            <strong>1. Upload Hackathon Brochure / Invitation PDF</strong>
+            <strong>1. Upload Hackathon Brochure / Invitation (PDF or image)</strong>
             <p>{pdfFile ? `Selected: ${pdfFile.name}` : "Event name, organizer, and dates are extracted automatically."}</p>
             <input
               type="file"
-              accept=".pdf"
-              aria-label="Hackathon PDF"
+              accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/*"
+              aria-label="Hackathon brochure (PDF or image)"
               required
               onChange={(e) => onPickPdf(e.target.files[0])}
             />
           </div>
 
+          {warnings.map((w) => <p key={w} className="msg bad">{w}</p>)}
           <form onSubmit={createTeamFromPdf}>
             <div className="grid-2">
               <label>
@@ -113,11 +118,11 @@ export default function Student({ me }) {
               </label>
               <label>
                 Hackathon / Event Name
-                <input value={eventName} onChange={(e) => setEventName(e.target.value)} placeholder="Auto-filled from PDF" required />
+                <input value={eventName} onChange={(e) => setEventName(e.target.value)} placeholder="Auto-filled from the file" required />
               </label>
               <label>
                 Organizing Institution
-                <input value={organizer} onChange={(e) => setOrganizer(e.target.value)} placeholder="Auto-filled from PDF" />
+                <input value={organizer} onChange={(e) => setOrganizer(e.target.value)} placeholder="Auto-filled from the file" />
               </label>
               <div className="row" style={{ margin: 0 }}>
                 <label>

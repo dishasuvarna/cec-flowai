@@ -4,6 +4,7 @@ import re
 import shutil
 from contextlib import asynccontextmanager
 from datetime import date, datetime
+from pathlib import Path
 from typing import List, Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
@@ -20,7 +21,7 @@ from .db import Base, SessionLocal, engine, get_db
 from .models import (Approval, Attendance, AuditLog, Certificate, Hackathon, InstitutionalRequest,
                      Notification, PolicyClause, Subject, Team, TeamMember, User)
 from .models import AgentInsight
-from .pdf_extract import extract_hackathon_from_pdf
+from .pdf_extract import _semester_for, extract_hackathon_from_file, kind_of, media_type_of
 from .rules import count_hackathons, find_overlap
 from .security import current_user, make_token, require, verify_password
 
@@ -330,14 +331,35 @@ def list_hackathons(_: User = Depends(current_user), db: Session = Depends(get_d
     return db.query(Hackathon).order_by(Hackathon.start_date).all()
 
 
+MAX_BROCHURE_BYTES = 15 * 1024 * 1024
+
+
+async def _read_brochure(file: UploadFile) -> bytes:
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "The file is empty")
+    if len(raw) > MAX_BROCHURE_BYTES:
+        raise HTTPException(413, "File is larger than 15 MB")
+    if kind_of(raw) == "unknown":
+        raise HTTPException(400, "Please upload a PDF or an image (PNG, JPG, WEBP)")
+    return raw
+
+
+def _extract_or_400(raw: bytes, filename: str) -> dict:
+    try:
+        return extract_hackathon_from_file(raw, filename)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.post("/hackathons/preview-pdf")
 async def preview_hackathon_pdf(
     file: UploadFile = File(...),
     _: User = Depends(require("student", "hod", "coordinator")),
 ):
-    """Extract hackathon metadata from an uploaded PDF without saving yet."""
-    raw = await file.read()
-    return extract_hackathon_from_pdf(raw, file.filename or "hackathon.pdf")
+    """Extract hackathon metadata from an uploaded PDF or image without saving yet."""
+    raw = await _read_brochure(file)
+    return _extract_or_400(raw, file.filename or "hackathon.pdf")
 
 
 @app.post("/hackathons/from-pdf")
@@ -351,26 +373,35 @@ async def create_hackathon_from_pdf(
     _: User = Depends(require("student", "hod", "coordinator")),
     db: Session = Depends(get_db),
 ):
-    """Upload a hackathon brochure/pamphlet PDF to auto-extract details and register the event."""
-    raw = await file.read()
-    meta = extract_hackathon_from_pdf(raw, file.filename or "hackathon.pdf")
+    """Register an event from a brochure (PDF or image). Values typed by the person win over what was read."""
+    raw = await _read_brochure(file)
+    needs_read = not (name and name.strip() and start_date)
+    meta = _extract_or_400(raw, file.filename or "hackathon.pdf") if needs_read else \
+        {"name": "", "organizer": "", "start_date": None, "end_date": None, "semester": ""}
     if name and name.strip():
         meta["name"] = name.strip()
     if organizer and organizer.strip():
         meta["organizer"] = organizer.strip()
     if start_date:
         meta["start_date"] = start_date
-    if end_date:
+        meta["end_date"] = end_date or (meta["end_date"] if meta.get("end_date") and meta["end_date"] >= start_date else start_date)
+        meta["semester"] = (semester or "").strip() or _semester_for(start_date)
+    elif end_date:
         meta["end_date"] = end_date
-    elif start_date and meta["end_date"] < start_date:
-        meta["end_date"] = start_date
-    if semester and semester.strip():
-        meta["semester"] = semester.strip()
+    if not meta.get("name"):
+        raise HTTPException(400, "Event name is missing. Please type it in")
+    if not meta.get("start_date"):
+        raise HTTPException(400, "Event dates could not be read. Please enter the start and end date")
+    if not meta.get("end_date"):
+        meta["end_date"] = meta["start_date"]
     if meta["end_date"] < meta["start_date"]:
         raise HTTPException(400, "End date is before start date")
+    if semester and semester.strip():
+        meta["semester"] = semester.strip()
 
-    safe_name = (file.filename or "brochure.pdf").replace("/", "_").replace("\\", "_")
-    dest = BROCHURE_DIR / f"{meta['start_date']}_{safe_name}"
+    ext = {"application/pdf": ".pdf", "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}.get(media_type_of(raw), ".bin")
+    stem = re.sub(r"[^\w\-. ]+", "_", (file.filename or "brochure").rsplit(".", 1)[0]) or "brochure"
+    dest = BROCHURE_DIR / f"{meta['start_date']}_{stem}{ext}"
     dest.write_bytes(raw)
 
     h = Hackathon(
@@ -396,8 +427,10 @@ def download_brochure(hackathon_id: int, _: User = Depends(current_user), db: Se
     h = db.get(Hackathon, hackathon_id)
     if not h or not h.brochure_path:
         raise HTTPException(404, "Brochure not uploaded")
-    return FileResponse(h.brochure_path, media_type="application/pdf",
-                        filename=f"{h.name.replace(' ', '_')}_brochure.pdf")
+    ext = Path(h.brochure_path).suffix or ".pdf"
+    mt = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(ext.lower(), "application/pdf")
+    return FileResponse(h.brochure_path, media_type=mt,
+                        filename=f"{h.name.replace(' ', '_')}_brochure{ext}")
 
 
 @app.get("/staff")

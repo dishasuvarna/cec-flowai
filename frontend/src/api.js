@@ -14,5 +14,6 @@ export async function api(path, body, method = body ? "POST" : "GET") {
     const e = await res.json().catch(() => ({}));
     throw new Error(typeof e.detail === "string" ? e.detail : "Request failed. Check the fields and try again.");
   }
-  return res.headers.get("content-type")?.includes("pdf") ? res.blob() : res.json();
+  const ct = res.headers.get("content-type") || "";
+  return ct.includes("pdf") || ct.startsWith("image/") ? res.blob() : res.json();
 }
